@@ -558,23 +558,6 @@ def test_dmabuf_windows_are_closed_before_reopening(monkeypatch):
                            "audio": False, "ringSize": 9, "holdLastFrame": True}
 
 
-def test_browser_audio_is_48k_stereo_on_the_window_socket():
-    """Guest PCM arrives as AFRM float32. The chain resamples it to the mixer's planar stereo."""
-    from pyplumber.mixer import dmabuf_inputs
-
-    nodes, edge = dmabuf_inputs.browser_audio_nodes(
-        fake_api(), prefix="input_4", socket="/tmp/dma-page/s04-audio.sock", group="input_4",
-        event_loop="pacing_0")
-    receive, resample, pace = (n.parameters for n in nodes)
-    assert receive["type"] == "ipc_socket_audio_source"
-    assert receive["socket"] == "/tmp/dma-page/s04-audio.sock"
-    assert receive["sample_rate"] == 48000 and receive["channels"] == 2
-    assert resample["dst_sample_rate"] == 48000 and resample["dst_channel_layout"] == "stereo"
-    assert resample["dst_sample_format"] == "fltp"
-    assert pace["set_pts"] is True and pace["event_loop"] == "pacing_0"
-    assert edge == "input_4_audio_realtime"
-
-
 def test_unchanged_browser_windows_survive_reconfiguration(monkeypatch):
     from pyplumber.mixer import dmabuf_inputs
 

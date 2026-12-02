@@ -415,7 +415,7 @@ class Source:
     # the show; the oldest beyond this many more than the show's peak go.
     park_limit: int = 0
     capture_cadence: str = "continuous"  # browser: "on_change" permits intentional static holds
-    has_audio: bool = False        # an audio feed: a video or ndi track, or a browser window's captured PCM
+    has_audio: bool = False        # demux/decode an audio for video, NDI or browser inputs
     extra_ips: str = ""            # ndi: addresses (comma-separated) to find the source at besides mDNS
     # Video with an alpha channel (QuickTime Animation, ProRes 4444, PNG, VP8/VP9 WebM through
     # libvpx: inputs.ALPHA_CODEC_MAP...): decoded on the CPU to straight RGBA and uploaded, the way
