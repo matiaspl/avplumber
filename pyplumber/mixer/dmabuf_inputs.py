@@ -130,6 +130,37 @@ def dmabuf_cuda_input_nodes(api, *, prefix: str, socket: str,
     return nodes, cuda_edge
 
 
+def browser_audio_nodes(api, *, prefix: str, socket: str, group: str,
+                        event_loop: str | None = None) -> Tuple[list, str]:
+    """One window's captured PCM, in the shape of a file source's audio edge.
+
+    The browser writes AFRM packets of interleaved float32, 48 kHz stereo, on *socket*.
+    They are resampled to planar float and rebased onto the host clock, which is what the
+    mixer's audio clock reads.
+    """
+    from pyplumber.node import InternalNode
+
+    raw, resampled, paced = (f"{prefix}_{name}" for name in ("browser_pcm", "browser_fltp", "audio_realtime"))
+    source = type("IpcSocketAudioSource", (InternalNode,), {"TYPE": "ipc_socket_audio_source"})
+    loop = {} if event_loop is None else {"event_loop": event_loop}
+    nodes = [
+        source({"name": f"{prefix}_audio", "socket": socket, "sample_rate": 48000, "channels": 2,
+                "dst": raw, "group": group, "auto_restart": "group"}),
+        api.ResampleAudio({
+            "name": f"{prefix}_audio_resample", "src": raw, "dst": resampled, "group": group,
+            "dst_sample_rate": 48000, "dst_channel_layout": "stereo", "dst_sample_format": "fltp",
+            "compensation": 0, "auto_restart": "group",
+        }),
+        api.Realtime({
+            "name": f"{prefix}_audio_pace", "src": resampled, "dst": paced, "group": group,
+            "set_pts": True, "master": False, "auto_restart": "group",
+            "time_base": "1/120000", "negative_time_tolerance": .25, "discontinuity_threshold": 1.0,
+            **loop,
+        }),
+    ]
+    return nodes, paced
+
+
 def rest_request(base_url: str, method: str, path: str, body=None, timeout: float = 60):
     """A TimeoutError means the service may still be carrying the request out."""
     data = None if body is None else json.dumps(body).encode("utf-8")
@@ -166,7 +197,7 @@ def open_windows(base_url: str, windows: List[dict]) -> None:
     existing = {w["id"]: w for w in status.get("windows", [])}
     changed = []
     for spec in windows:
-        wanted = {**spec, "audio": False}
+        wanted = {**spec, "audio": bool(spec.get("audio", False))}
         current = existing.get(spec["id"])
         if current and current.get("stats", {}).get("quarantinedFrameCount", 0):
             raise RuntimeError(f"Browser {spec['id']} has quarantined DMA-BUF frames; restart its browser worker")

@@ -4,6 +4,7 @@ import type { IpcMainEvent } from 'electron';
 import { ipcMain } from 'electron';
 import type { LogSink } from '../support/Logger';
 import { AUDIO_FRAME_CHANNEL, type AudioFrameMessage } from '../../shared/ipc-contracts';
+import { encodeAudioFrame } from './audioFrame';
 import type { ICaptureChannel } from './ICaptureChannel';
 
 const MAX_PENDING_BYTES = 8 * 1024 * 1024; // 8 MiB backpressure cap per client
@@ -100,7 +101,9 @@ export class AudioCaptureChannel implements ICaptureChannel {
     if (payload.windowId !== this.opts.windowId) return;
     const pcm = payload.pcm;
     if (!(pcm instanceof Uint8Array) || pcm.byteLength === 0) return;
-    const buf = Buffer.from(pcm.buffer, pcm.byteOffset, pcm.byteLength);
+    const sampleRate = Number.isFinite(payload.sampleRate) ? payload.sampleRate : 0;
+    const timestampNs = typeof payload.timestampNs === 'bigint' ? payload.timestampNs : 0n;
+    const buf = encodeAudioFrame(pcm, timestampNs, sampleRate);
     for (const client of this.clients) {
       if (client.pending + buf.length > MAX_PENDING_BYTES) {
         client.dropped++;

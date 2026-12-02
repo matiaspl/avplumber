@@ -25,7 +25,7 @@ from .color import Color, TEN_BIT_FORMATS, default_codec, hdr_metadata, renditio
 from .config import FEEDS
 from .control import BlockingConnection, MixerControl
 from .audio_gain import AudioGainController, register_audio_gain_commands
-from .dmabuf_inputs import (BrowserStartupUnsettled, dmabuf_cuda_input_nodes, open_windows, paint_windows,
+from .dmabuf_inputs import (BrowserStartupUnsettled, browser_audio_nodes, dmabuf_cuda_input_nodes, open_windows, paint_windows,
                             refresh_windows, rest_request, wait_for_sockets)
 from .dsk import DownstreamKeyer, register_dsk_commands
 from .inputs import ALPHA_CODEC_MAP, build_input, build_v210_input, build_raw420_input
@@ -1083,7 +1083,7 @@ def _build_from_config(options: MixerOptions, cfg: "mixer_config.MixerConfig", a
     if browsers:
         open_windows(options.dmabuf_rest, [{"id": s.id, "url": s.location, "width": s.width,
                                             "height": s.height, "fps": mixer_config.paint_rate(s.fps or cfg.fps),
-                                            "ringSize": cfg.browser_frame_queue,
+                                            "audio": s.has_audio, "ringSize": cfg.browser_frame_queue,
                                             "holdLastFrame": s.hold_last_frame} for s in browsers.values()])
         wait_for_sockets([f"{options.dmabuf_socket_dir}/{s.id}.sock" for s in browsers.values()],
                          options.preheat_timeout_sec)
@@ -1130,6 +1130,16 @@ def _build_from_config(options: MixerOptions, cfg: "mixer_config.MixerConfig", a
                 event_loop=_pacing_loop(index))
             for node in nodes:
                 avp.addNode(node)
+            if source.has_audio:
+                # The window's PCM, paced like a file's audio so the mixer's clock can read it.
+                # The socket is created with the window, before this graph starts.
+                audio_nodes, audio_edge = browser_audio_nodes(
+                    api, prefix=f"input_{index}",
+                    socket=f"{options.dmabuf_socket_dir}/{source.id}-audio.sock",
+                    group=group, event_loop=_pacing_loop(index))
+                for node in audio_nodes:
+                    avp.addNode(node)
+                audio_edges.append((source.id, audio_edge))
         else:
             fps_num, fps_den = mixer_config.rate_pair(cfg.fps)
             file_params: dict[str, Any] = dict(group=group, fps=fps_num, fps_den=fps_den, hwaccel=HWACCEL, loop=source.loop,

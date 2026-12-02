@@ -14,26 +14,18 @@ class DmaCollectorProcessor extends AudioWorkletProcessor {
     this.batchSamples = (options && options.processorOptions && options.processorOptions.batchSamples) || 1024;
     this.buffer = new Float32Array(this.batchSamples * 2);
     this.offset = 0;
-    this.channels = 0;
   }
   process(inputs) {
     const input = inputs[0];
-    if (!input || input.length === 0) return true;
-    const ch = input.length;
-    if (ch !== this.channels) {
-      this.channels = ch;
-      this.buffer = new Float32Array(this.batchSamples * ch);
-      this.offset = 0;
-    }
+    if (!input || input.length === 0 || !input[0]) return true;
     const frames = input[0].length;
+    const right = input.length > 1 ? input[1] : input[0];
     for (let i = 0; i < frames; i++) {
-      for (let c = 0; c < ch; c++) {
-        const lane = input[c];
-        this.buffer[this.offset++] = lane ? lane[i] : 0;
-      }
+      this.buffer[this.offset++] = input[0][i];
+      this.buffer[this.offset++] = right ? right[i] : input[0][i];
       if (this.offset >= this.buffer.length) {
         const chunk = this.buffer.slice(0);
-        this.port.postMessage({ pcm: chunk.buffer, channels: ch, sampleRate, frames: this.batchSamples }, [chunk.buffer]);
+        this.port.postMessage({ pcm: chunk.buffer, channels: 2, sampleRate, frames: this.batchSamples }, [chunk.buffer]);
         this.offset = 0;
       }
     }
@@ -135,7 +127,9 @@ export class AudioCapturePipeline {
   }
 
   private async createCollector(): Promise<AudioContext> {
-    const ctx = new AudioContext();
+    const ctx = new AudioContext({ sampleRate: 48000 });
+    // Offscreen, with no user gesture: a suspended context captures silence.
+    void ctx.resume();
     const blob = new Blob([WORKLET_SOURCE], { type: 'application/javascript' });
     const url = URL.createObjectURL(blob);
     try {
