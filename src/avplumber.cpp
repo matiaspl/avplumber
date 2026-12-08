@@ -1447,6 +1447,10 @@ AVPlumber::AVPlumber() {
         set_thread_name("avplumber main");
     }
     av::init();
+    // Devices (decklink, v4l2, alsa, ...) are not part of the muxer/demuxer tables until they are
+    // registered. Without this, `format: "decklink"` finds nothing: av_find_input_format() and
+    // av_guess_format() iterate the lists that avdevice_register_all() installs.
+    avdevice_register_all();
     av::set_logging_level(AV_LOG_INFO);
     std::shared_ptr<NodeManager> nm = std::make_shared<NodeManager>();
     impl_ = new ControlImpl(nm);
