@@ -382,6 +382,10 @@ class MetalTransition(InternalNode):
     TYPE = "metal_transition"
 
 
+class MetalKeyer(InternalNode):
+    TYPE = "metal_keyer"
+
+
 class MuxNb(InternalNode):
     TYPE = "mux_nb"
 
