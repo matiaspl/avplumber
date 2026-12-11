@@ -105,6 +105,12 @@ SRCDIR = src
 
 NODES_SRC = $(shell find $(SRCDIR)/nodes -maxdepth 1 -name '*.cpp')
 PYTHON_NODE_SRCS = $(shell find $(SRCDIR)/nodes/python -maxdepth 1 -name '*.cpp')
+# The Metal compositor and IOSurface nodes are macOS-only. Their C++ wrappers sit in the node
+# glob, so a Linux build would compile them (and their Metal headers) unless they are removed
+# here; only the Objective-C++ half is listed separately below.
+ifneq ($(UNAME_S),Darwin)
+NODES_SRC := $(filter-out $(wildcard $(SRCDIR)/nodes/metal_*.cpp) $(wildcard $(SRCDIR)/nodes/iosurface_*.cpp),$(NODES_SRC))
+endif
 # Objective-C++ sources (Metal/VideoToolbox) are macOS-only and listed explicitly: the node glob
 # above sees .cpp only.
 ifeq ($(UNAME_S),Darwin)
