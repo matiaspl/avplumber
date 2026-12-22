@@ -20,7 +20,9 @@ def paced_udp_url(url, rate):
     if parsed.scheme != "udp" or not parsed.hostname:
         raise ValueError("Expected a UDP destination for the MPEG-TS pacer")
     query = dict(parse_qsl(parsed.query, keep_blank_values=True))
-    query.update(pkt_size=1316, bitrate=rate, burst_bits=10528, buffer_size=8388608)
+    # FFmpeg's sender drops from its schedule any sleep overshoot beyond the burst allowance. With
+    # one datagram of it, macOS fell behind the mux rate until the send queue filled; 20 ms held it.
+    query.update(pkt_size=1316, bitrate=rate, burst_bits=rate // 50, buffer_size=8388608)
     return parsed._replace(query=urlencode(query)).geturl()
 
 
