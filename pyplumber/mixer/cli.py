@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from fractions import Fraction
 
 from pyplumber.jsonlog import configure_logging
+from pyplumber.mixer import clipcache
 from pyplumber.mixer.application import (
     DEFAULT_FPS, HWACCEL, OUTPUT_GROUP, ROUTER_GROUP, JANUS_DEFAULT_HOST, JANUS_DEFAULT_VIDEO_PORT, JANUS_DEFAULT_VIDEO_PT,
     JANUS_DEFAULT_VIDEO_SSRC, JANUS_DEFAULT_VIDEO_BITRATE_KBPS,
@@ -209,9 +210,10 @@ def _build(options: GraphOptions, api, on_error: ExitStack) -> MixerApplication:
         from .dmabuf_outputs import tap_monitor
         program = tap_monitor(avp, api, mixer.backend, options.dmabuf_monitor_dir, "program", program,
                               mixer.color, options.working_format, OUTPUT_GROUP, HWACCEL)
-    listener = _build_renditions(avp, api, options, _flag_renditions(options, *canvas), program,
+    renditions = _flag_renditions(options, *canvas)
+    listener = _build_renditions(avp, api, options, renditions, program,
                                  canvas=canvas, working_format=options.working_format, backend=mixer.backend)
-    return _application(avp, mixer, options, input_edges, listener, routed_inputs=routed_inputs,
+    return _application(avp, mixer, options, input_edges, listener, renditions=renditions, routed_inputs=routed_inputs,
                         compositor_inputs=() if routed_inputs else tuple((i,) for i in range(len(input_edges))),
                         browser_windows=tuple(options.dmabuf_inputs))
 
@@ -286,6 +288,14 @@ def parse_args(argv: list[str] | None = None) -> GraphOptions:
              f"(default: {GraphOptions.start_stable_timeout_sec:g})")
     add("--wipe-file", help="Alpha wipe clip to warm the media-wipe chain up with at start "
                             "(the TUI still selects the clip for each wipe)")
+    add("--wipe-cache-format", choices=clipcache.FORMATS, default=GraphOptions.wipe_cache_format,
+        help="Precache wipes as raw frames (default) or nvJPEG color with lossless alpha")
+    add("--wipe-cache-fallback", choices=clipcache.FALLBACKS, default=GraphOptions.wipe_cache_fallback,
+        help="What a wipe becomes when a frame cannot be compressed: raw frames (default), or none: "
+             "the clip is unavailable (reported, a take of it refused) and the show starts without it")
+    add("--wipe-cache-headroom-mb", type=float, default=GraphOptions.wipe_cache_headroom_mb,
+        help="Free GPU memory the wipe cache must leave when it allocates (default: none; "
+             "1024 with --wipe-cache-fallback none, whose budget is the library's own size)")
     add("--wipe-cache-mb", type=float, default=GraphOptions.wipe_cache_mb,
         help="GPU wipe cache budget in MiB (default: 640; 0 decodes on each take)")
     add("--webui-url", default="", help="Register the graph with an AVPlumber web UI, e.g. http://127.0.0.1:22222")

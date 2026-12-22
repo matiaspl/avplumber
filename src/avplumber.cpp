@@ -322,7 +322,11 @@ public:
                     all_good = false;
                     logstream << "Command " << cmd << " " << arg << " failed: " << e.what();
                     if (!is_terminal) {
-                        out << "500 ERROR: " << e.what() << "\n";
+                        // The reply is one line. A text of more (a Python command's exception
+                        // carries its traceback) would be read as the replies to the client's
+                        // next commands; the log line above has all of it.
+                        const std::string what = e.what();
+                        out << "500 ERROR: " << what.substr(0, what.find_first_of("\r\n")) << "\n";
                     }
                 }
             }
@@ -1100,7 +1104,8 @@ public:
         };
 
         // mixer.move {"mixer":"mixer","scene":"scene_name","duration_sec":1.0,"curve":"ease-in-out",
-        //             "unmatched":"fade"}: layers of a source in both scenes glide from Program's
+        //             "unmatched":"fade","split":false}: split shares the two boxes' divider.
+        //             Layers of a source in both scenes glide from Program's
         //             placement to the scene's; the others fade (default) or cut at the half. It
         //             fades when it cannot glide; mixer.status "move" says why.
         commands_["mixer.move"] = [this, mixerOrchestrator, mixerJsonRequest](ClientStream &cs, std::string &arg) {
@@ -1114,7 +1119,7 @@ public:
                 ? std::optional<int64_t>(req.at("at_show_tick").get<int64_t>()) : std::nullopt,
                 InstanceSharedObjects<avp::ShowSync>::getIfExists(manager_->instanceData(), "show_sync").get());
             orch.move(req.at("scene").get<std::string>(), duration_sec, curve, req.value("unmatched", std::string("fade")),
-                      CommandTiming::received());
+                      CommandTiming::received(), req.value("split", false));
         };
 
         // mixer.lever {"mixer":"mixer","position":0.4,"duration_sec":1.0,"curve":"linear","color":null,
@@ -1152,7 +1157,8 @@ public:
                                                                        req.value("unmatched", std::string("fade")));
         };
 
-        // mixer.wipe {"mixer":"mixer","scene":"scene_name","wipe_file":"/path/with spaces.mov","duration_sec":2.0}
+        // mixer.wipe {"mixer":"mixer","scene":"scene_name","wipe_file":"/path/with spaces.mov","duration_sec":2.0,
+        //             "hold":{"at":0.4,"sec":1.2}}   (hold optional)
         commands_["mixer.wipe"] = [this, mixerOrchestrator, mixerJsonRequest](ClientStream &cs, std::string &arg) {
             json req = mixerJsonRequest("mixer.wipe", arg);
             std::string mixer_name = req.at("mixer").get<std::string>();
@@ -1165,8 +1171,17 @@ public:
                 duration_sec = probeMediaDurationSec(wipe_file);
             if (duration_sec <= 0)
                 throw Error("mixer.wipe: duration_sec must be > 0");
+            // "hold": {"at": progress of the held frame in (0, 1), "sec": its hold >= 0}; null,
+            // absent or sec 0: none (MixerOrchestrator::wipe validates it).
+            std::optional<avp::mixer::WipeHold> hold;
+            if (req.contains("hold") && !req.at("hold").is_null()) {
+                const json& h = req.at("hold");
+                if (!h.is_object() || !h.contains("at") || !h.contains("sec"))
+                    throw Error("mixer.wipe: hold must be {\"at\": <float>, \"sec\": <float>}");
+                hold = avp::mixer::WipeHold{h.at("at").get<double>(), h.at("sec").get<double>()};
+            }
             auto orch = mixerOrchestrator(mixer_name);
-            orch.wipe(scene_name, wipe_file, duration_sec);
+            orch.wipe(scene_name, wipe_file, duration_sec, req.value("switch_at", avp::mixer::kWipeSwitchAt), hold);
         };
 
         // mixer.wipe.warmup {"mixer":"mixer","wipe_file":"/path/wipe.mov","timeout_ms":30000}:

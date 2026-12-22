@@ -414,7 +414,10 @@ class Source:
     # the next source of that format, instead of destroyed under the driver lock in the middle of
     # the show; the oldest beyond this many more than the show's peak go.
     park_limit: int = 0
-    capture_cadence: str = "continuous"  # browser: "on_change" permits intentional static holds
+    # "on_change": the source sends a picture only when it has a new one, so a held picture is no repeat
+    # of Program (mixer_delivery counts it as a static hold). Browser: optional. NDI: the default, as NDI
+    # is variable-rate (a graphics or screen sender sends nothing while its picture stands still).
+    capture_cadence: str = "continuous"
     has_audio: bool = False        # demux/decode an audio for video, NDI or browser inputs
     extra_ips: str = ""            # ndi: addresses (comma-separated) to find the source at besides mDNS
     # Video with an alpha channel (QuickTime Animation, ProRes 4444, PNG, VP8/VP9 WebM through
@@ -592,6 +595,10 @@ class AuxBusConfig:
     pgm_delay_frames: int = 1
     full_rate: bool = False              # run at the canvas rate at 50/60 fps instead of half
     label: str = ""                      # the control page's name for it; "" names it by its preset or id
+    # "follow": mixer_pvw_follow writes composition from fixed scenes (default). "external": clocked
+    # compositor + outputs only; the client sets composition via mixer.aux_composition (studio
+    # monitor buses). External buses do not freeze mixer.scene definitions.
+    mode: str = "follow"
 
 
 # A flattened scene's frames reach the scene slots, the AUX buses and the keyer on a flatten slot's
@@ -812,7 +819,30 @@ class MixerConfig:
                 **({"scene_keys": upstream} if upstream else {}),
                 **({"aux_buses": [b.id for b in self.aux_buses]} if self.aux_buses else {}),
                 **({"preview_outputs": previews} if previews else {}),
-                **({"scene_info": info} if (info := self.scene_info()) else {})}
+                **({"scene_info": info} if (info := self.scene_info()) else {}),
+                # Every scene → leaf pad ids (nested scenes expanded). Unlike scene_info, plain
+                # scenes are included so control surfaces can filter sources by scene.
+                **({"scene_sources": self.scene_sources()} if self.scenes else {})}
+
+    def scene_sources(self) -> Dict[str, List[str]]:
+        """Per scene, the controllable pad ids its items reach (z-order, unique). Nested scenes —
+        inline or flattened — are expanded to their members; flatten slot pads (`~flatN`) are not
+        listed, so a Sources filter can match `GET /mixer/sources`."""
+        scenes = {sc.id: sc for sc in self.scenes}
+
+        def pads(scene_id: str, visiting: frozenset) -> List[str]:
+            if scene_id in visiting or scene_id not in scenes:
+                return []
+            nested = visiting | {scene_id}
+            out: List[str] = []
+            for item in scenes[scene_id].items:
+                if item.source in scenes:
+                    out.extend(pads(item.source, nested))
+                else:
+                    out.append(item.source)
+            return out
+
+        return {sc.id: list(dict.fromkeys(pads(sc.id, frozenset()))) for sc in self.scenes}
 
     def scene_info(self) -> Dict[str, Dict[str, Any]]:
         """Per scene with a label, a description, flatten or scenes inside or around it: what a
@@ -1004,9 +1034,9 @@ def _parse_source(s: Dict[str, Any], where: str, fps: int) -> Source:
             raise ConfigError(f"{where}: deinterlace needs decode_storage cuda, decoded_format (nv12 or p010le) "
                               "and no filter of its own")
         source_filter, filter_format, decoded_format = DEINTERLACE_FILTER, decoded_format, ""
-    cadence = s.get("capture_cadence", "continuous")
-    if cadence not in ("continuous", "on_change") or "capture_cadence" in s and kind != "browser":
-        raise ConfigError(f"{where}: capture_cadence must be continuous or on_change on a browser source")
+    cadence = s.get("capture_cadence", "on_change" if kind == "ndi" else "continuous")
+    if cadence not in ("continuous", "on_change") or "capture_cadence" in s and kind not in ("browser", "ndi"):
+        raise ConfigError(f"{where}: capture_cadence must be continuous or on_change on a browser or NDI source")
     hold_last_frame = s.get("hold_last_frame", True)
     if not isinstance(hold_last_frame, bool) or "hold_last_frame" in s and kind != "browser":
         raise ConfigError(f"{where}: hold_last_frame must be a boolean on a browser source")
@@ -1622,8 +1652,13 @@ def parse_aux_buses(values, cfg):
             raise ConfigError("aux needs a distinct explicit Janus RTP/RTCP port pair")
         if not isinstance(obj.get("label", ""), str):
             raise ConfigError(f"aux {bid}: label must be a string")
+        mode = obj.get("mode", "follow")
+        if mode not in ("follow", "external"):
+            raise ConfigError(f"aux {bid}: mode must be 'follow' or 'external'")
+        if mode == "external" and thumbnails:
+            raise ConfigError(f"aux {bid}: thumbnail banks cannot use mode external")
         result.append(AuxBusConfig(bid, tuple(scenes), (r,), layouts[0], tuple(layouts), max_layers,
-                                   label=obj.get("label", ""), **timing))
+                                   label=obj.get("label", ""), mode=mode, **timing))
     # The legacy audio leg's default ports are only claimed where a source actually has audio;
     # audio_rendition is None exactly then, and is what decides whether that leg is built.
     check_janus_ports([*cfg.renditions, *(b.renditions[0] for b in result)],

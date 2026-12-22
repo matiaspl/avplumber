@@ -13,6 +13,7 @@ import json
 import logging
 import os
 import sys
+import threading
 import time
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Callable, Mapping
@@ -29,10 +30,16 @@ from .dmabuf_inputs import (BrowserStartupUnsettled, dmabuf_cuda_input_nodes, io
                             open_iosurface_windows, open_windows, paint_windows, stop_iosurface_windows,
                             refresh_windows, rest_request, wait_for_sockets)
 from .dsk import DownstreamKeyer, register_dsk_commands
+from ..live_inputs import is_live_input
 from .inputs import ALPHA_CODEC_MAP, build_browser_audio, build_input, build_v210_input, build_raw420_input
+from .browser_control import BrowserController, register_browser_commands
+from .source_control import (SETTABLE_KINDS, SourceController, SourceUrls, chain_teams,
+                             register_source_commands, source_pads)
 from .input_slots import InputSlots, register_input_commands, release_input_commands
 from .janus import (DEFAULT_KEYFRAME_MIN_INTERVAL_MS, JANUS_KEYFRAME_NODE, JanusVideoConfig,
                     RtcpFeedbackGroup, add_nodes, build_janus_output, dpb_options, release_commands)
+from ..mpegts_transport import mux_rate, paced_udp_url
+from ..srt_wire import srt_sender
 from ..transform import transform_output, transform_params
 
 
@@ -40,7 +47,12 @@ if TYPE_CHECKING:
     from .aux import AuxBuses
 
 log = logging.getLogger("mixer")
+# Free VRAM a strict (fallback "none") wipe cache leaves for the show: its budget is the
+# library's own size, so this is what keeps a large library from taking the device.
+STRICT_WIPE_HEADROOM_MB = 1024.0
 DEFAULT_FPS = 30
+# Frame keys pause/seek need on each decoded frame (wallclock for resume-at; frame_ts for seek).
+PLAYBACK_FRAME_METADATA = ("wallclock", "frame_ts")
 # Instance-owned: a global (@) device survives shutdown until CUDA static teardown.
 HWACCEL = "mixer_gpu"
 # The fallback chain of a CPU-decoded alpha source (alpha.fallback_layout): a layout the GPU
@@ -51,9 +63,14 @@ HWACCEL = "mixer_gpu"
 ALPHA_UPLOAD = RGBA_UPLOAD
 # NDI (FFmpeg's libndi_newtek, ENABLE_NDI=1 images): source discovery waits this long when opening.
 NDI_INPUT_OPTIONS = {"wait_sources": "5"}
-# Seconds an NDI read may bring nothing before its input fails and the source's group restarts with a
-# new receiver: a receiver left unread for a while (as by a show's slow start) can go silent for good.
+# Continuous cameras must deliver packets. Graphics may hold one picture indefinitely.
 NDI_READ_TIMEOUT_S = 2
+NDI_DISCONNECT_TIMEOUT_S = 10
+# Seconds a network feed (SRT, UDP, RTMP...) may bring nothing before its input fails and the source's
+# group restarts with a new connection. Without it a stalled SRT connection (keepalives only, no data:
+# the receiver read nothing and the sender held its packets back) waited forever, and a failed one
+# (EIO when the sender went away) ended its chain for good. 2 s is ten times a 200 ms SRT latency.
+LIVE_READ_TIMEOUT_S = 2
 # NDI is paced by arrival, as a network feed: a frame held a frame period absorbs arrival jitter, and
 # frames this far ahead of the timeline (anchored on a picture that waited, as during a show's slow
 # start) resync it. Held longer, they back up into the input, whose receiver then drops frames, and
@@ -65,12 +82,24 @@ NDI_EARLY_RESYNC_S = 0.1
 # frame periods between the picture being paced and the newest one received: the older ones are
 # dropped until NDI_BACKLOG_KEEP are left. Between whole periods, so that jitter decides neither.
 NDI_BACKLOG_MAX, NDI_BACKLOG_KEEP = 3.5, 1.5
+# A live source whose team is pinned to its arrival (a fixed offset: realtime.team.set_offset) holds
+# its newest frame its delay after it came. A timestamp jump the engine places late, or a sender's
+# burst when it reconnects, would hold every frame longer for the rest of the show (the Jio cameras
+# 3.8 s against 2 s, 2026-12-11): held more than this beyond the delay for a second, the backlog is
+# dropped and the newest frames keep the delay (realtime "fixed_max_buffered"). Off while unpinned.
+FIXED_BACKLOG_MAX_S = 0.2
 # Nothing in a show reads what input_rec stamps on decoded frames (realtime's frame counters serve
 # its teams and the OBS embedding, speed nodes read frame_ts); stamping costs every hop a copy.
 SOURCE_FRAME_METADATA: list = []
 MIXER_NAME = "mixer"
 ROUTER_GROUP = "mixer_preheat_router"
 OUTPUT_GROUP = "output"
+# SRT mode=listener blocks avformat open until a caller connects (libsrt listen_timeout
+# defaults to infinite). Starting that Output inside OUTPUT_GROUP freezes the whole
+# preheat — seen live: client_output open hung for minutes, Setup timed out, SRT.qr
+# overflowed on the already-started camera inputs. These chains start after setReady,
+# on a daemon thread, so a late client only delays their own leg.
+LISTEN_OUTPUT_GROUP = "output_listen"
 JANUS_DEFAULT_HOST = "127.0.0.1"
 JANUS_DEFAULT_VIDEO_PORT = 5004
 JANUS_DEFAULT_VIDEO_PT = 96
@@ -146,6 +175,15 @@ class MixerOptions:
     # leaves this name alone and skips the audio_mixer-specific gain controller.
     audio_router_node: str = ""
     build_audio_mixer: bool = True
+    # Pause node + named realtime team on every video source's chain, so pause / seek / resume
+    # (and resume … at) work without an application monkeypatching build_input. Not on an NDI
+    # source's: its plain input node has nothing to pause or seek. Off for demos.
+    playback_control: bool = False
+    # What mixer.source.set / prepare may give an input: FFmpeg protocol names ("srt", "https";
+    # "file" is every file) and absolute directories (the files below them). None: any URL, as
+    # the control port's node.param.set takes. Set it when the commands are reachable by others
+    # than the operator of the host, e.g. through the REST API (source_control.SourceUrls).
+    source_urls: tuple[str, ...] | None = None
     cuda_ipc_inputs: tuple[tuple[str, str], ...] = ()
     cuda_ipc_output: str = ""
     dmabuf_monitor_dir: str = ""
@@ -153,6 +191,11 @@ class MixerOptions:
     # For a show watched in the desktop app; a browser cannot play such a bus.
     local_aux_previews: bool = False
     cuda_ipc_slots: int = 12
+    wipe_cache_format: str = "raw"
+    wipe_cache_fallback: str = "raw"        # "none": a clip not held whole compressed is unavailable, never raw
+    # Free VRAM the wipe cache must leave when it allocates. None: 0, or STRICT_WIPE_HEADROOM_MB
+    # under fallback "none", where the budget is the library's own size and only this bounds it.
+    wipe_cache_headroom_mb: float | None = None
 
     def __post_init__(self):
         if self.browser_frame_queue is None:
@@ -161,6 +204,12 @@ class MixerOptions:
     def validate(self) -> None:
         if self.working_format not in mixer_config.WORKING_FORMATS:
             raise ValueError(f"--working-format must be one of {mixer_config.WORKING_FORMATS}")
+        if self.wipe_cache_format not in clipcache.FORMATS:
+            raise ValueError(f"--wipe-cache-format must be one of {clipcache.FORMATS}")
+        if self.wipe_cache_fallback not in clipcache.FALLBACKS:
+            raise ValueError(f"--wipe-cache-fallback must be one of {clipcache.FALLBACKS}")
+        if self.wipe_cache_fallback == "none" and self.wipe_cache_format != "nvjpeg":
+            raise ValueError("--wipe-cache-fallback none requires --wipe-cache-format nvjpeg")
         if self.wipe_color not in ("", "sdr"):
             raise ValueError("--wipe-color supports sdr only; HDR alpha wipes are unsupported")
         if self.backend == "cuda" and not self.codec.endswith("_nvenc"):
@@ -168,6 +217,7 @@ class MixerOptions:
         object.__setattr__(self, "fps", mixer_config.parse_rate(self.fps, "--fps"))
         if not 0 <= self.remote_control_port <= 65535:
             raise ValueError("remote_control_port must be between 0 and 65535")
+        SourceUrls(self.source_urls)
         if not 0 <= self.janus_rtcp_port <= 65535:
             raise ValueError("janus_rtcp_port must be between 0 and 65535")
         if self.preheat_timeout_sec <= 0:
@@ -229,6 +279,10 @@ class MixerApplication:
     dmabuf_rest: str = ""
     aux_buses: AuxBuses | None = None                # pyplumber.mixer.aux.AuxBuses, with a config that has buses
     wipe_cache_mb: float = 640.0            # hold decoded wipes in GPU memory
+    wipe_cache_fallback: str = "raw"        # "none": failed clips are reported, the show starts without them
+    # Clips the cache could not hold whole, with the reason (fallback "none" only): a take of one
+    # is refused by the engine. Filled by the preload; also in mixer.status wipe_cache.failed_clips.
+    wipe_cache_unavailable: dict = field(default_factory=dict)
     cut_latency_encoder: str = ""
     prewarm_cut_scenes: tuple[str, ...] = ()
     # (source.id, decoded/resampled audio edge) for every source with has_audio
@@ -243,13 +297,18 @@ class MixerApplication:
     start_stable_sec: float = START_STABLE_SEC
     start_stable_timeout_sec: float = START_STABLE_TIMEOUT_SEC
     compositor_inputs: tuple[tuple[int, ...], ...] = ()   # a compositor's inputs per input_edges entry; routed: none
-    # Input nodes that restart their own group when a read times out (NDI, with live_timeout): their
+    # Input nodes that restart their own group when a read times out (NDI and network feeds, with live_timeout): their
     # failure while the show starts is that restart, not the start's.
     restarting_inputs: tuple[str, ...] = ()
     input_slots: InputSlots | None = None   # a config show's sources, for mixer.input; --input shows: none
+    # Record/SRT chains whose Output open waits for a peer (LISTEN_OUTPUT_GROUP); started
+    # after setReady so preheat is not blocked on a client that has not connected yet.
+    deferred_output_groups: tuple[str, ...] = ()
     absent_inputs: tuple[str, ...] = field(default=(), init=False)   # edges of sources that gave no frame
     failed_inputs: tuple[str, ...] = field(default=(), init=False)   # those of them whose group did not start
     startup: dict | None = field(default=None, init=False)   # how going on air went; `mixer.startup` answers with it
+    srt_destinations: tuple[tuple[str, str, int], ...] = field(default=(), repr=False)
+    _srt_senders: ExitStack = field(default_factory=ExitStack, init=False, repr=False)
     _startup_error: str | None = field(default=None, init=False, repr=False)
     # Audio edges held empty while preheating, see _drain_preheat_audio: set once the
     # inputs start, emptied again as soon as the router consumes them.
@@ -305,17 +364,33 @@ class MixerApplication:
 
         The loader group is started only here. The player group runs already
         (mixer.start_groups); a take arms it to replay what this left behind.
-        A clip that is not cached whole, or that a later clip evicted, fails the start.
+        A clip that is not cached whole, or that a later clip evicted, fails the start --
+        except with fallback "none", where a clip the cache failed is reported (an error log
+        line per clip, wipe_cache_unavailable) and the show starts without that wipe.
         """
         self._wait_for_node(f"{MIXER_NAME}_{clipcache.CACHE_NODE}")   # its group starts asynchronously with the mixer's
         clips = tuple(dict.fromkeys(c for c in (self.wipe_file, *self.wipe_files) if c))
+        strict = self.wipe_cache_fallback == "none"
         for clip in clips:
             started = time.monotonic()
-            held = clipcache.preload(self.avp, MIXER_NAME, clip, timeout_sec=self.preheat_timeout_sec,
-                                     poll_sec=PREHEAT_POLL_INTERVAL_SEC, check=self._check_startup)
+            try:
+                held = clipcache.preload(self.avp, MIXER_NAME, clip, timeout_sec=self.preheat_timeout_sec,
+                                         poll_sec=PREHEAT_POLL_INTERVAL_SEC, check=self._check_startup,
+                                         strict=strict)
+            except clipcache.ClipFailed as failed:
+                if not strict:
+                    raise
+                log.error("WIPE UNAVAILABLE: %s", failed)
+                continue
             print(f"wipe cached: {clip} {held['frames']} frames, {held['bytes'] / 1048576:.1f} MiB, "
                   f"{(time.monotonic() - started) * 1000:.0f} ms", flush=True)
-        clipcache.require_cached(self.avp, MIXER_NAME, clips)
+        self.wipe_cache_unavailable = clipcache.require_cached(self.avp, MIXER_NAME, clips, strict=strict)
+        for clip, why in self.wipe_cache_unavailable.items():
+            log.error("WIPE UNAVAILABLE: %s: %s", clip, why)
+        if strict:
+            status = self.avp.node(f"{MIXER_NAME}_{clipcache.CACHE_NODE}").getObject("status")
+            print(f"wipe library: {len(clips) - len(self.wipe_cache_unavailable)} of {len(clips)} clips held, "
+                  f"{status['bytes'] / 1048576:.1f} MiB of VRAM, {status['rejections']} rejected frame(s)", flush=True)
 
     def _deferred_sources(self) -> tuple[str, ...]:
         """The edges of the sources start_sources_last holds back until the show runs."""
@@ -425,7 +500,14 @@ class MixerApplication:
             original(name, kind, message)
         self.avp.on_exception = failed
         try:
+            for name, destination, rate in self.srt_destinations:
+                wire = self._srt_senders.enter_context(srt_sender(destination))
+                url = paced_udp_url(wire, rate)
+                self.avp.executeCommandsFromString(f"node.param.set {name} url {json.dumps(url)}")
             self._start()
+        except BaseException:
+            self._srt_senders.close()
+            raise
         finally:
             self.avp.on_exception = original
 
@@ -485,6 +567,11 @@ class MixerApplication:
         # Warm-up counters are retained separately from the on-air measurement baseline.
         self.avp.registerControlCommand("mixer.startup", lambda _arg: json.dumps(self.startup) + "\n", True, True)
         self.avp.setReady()
+        # SRT listener Outputs block open until a caller connects: start them off the preheat
+        # thread so Setup sees ready regardless of whether a client is dialed in yet.
+        for group in self.deferred_output_groups:
+            threading.Thread(target=self.avp.group(group).startNodes, name=f"start-{group}",
+                             daemon=True).start()
         log.info("Generic mixer preheat complete: compositors and transition ready in %.1f s",
                  time.monotonic() - started)
 
@@ -769,7 +856,10 @@ class MixerApplication:
         # After the groups: a publisher's audio socket closing while its source group still runs
         # looks like a dropped feed, and the group's restart races the shutdown.
         stop_iosurface_windows(self.browser_processes)
-        self.avp.shutdown()
+        try:
+            self.avp.shutdown()
+        finally:
+            self._srt_senders.close()
         log.info("Graph stopped in %.1f s", time.monotonic() - started)
 
 
@@ -779,6 +869,7 @@ def load_avp_api():
     from pyplumber.node import (
         AssumeVideoFormat,
         Bsf,
+        BroadcastMpegtsOutput,
         CudaToV210,
         CudaTransform,
         AudioMixer,
@@ -811,6 +902,7 @@ def load_avp_api():
         OneToMany,
         Output,
         OutputNb,
+        Pause,
         PreheatVideoRouter,
         RawVideoFileCuda,
         Realtime,
@@ -828,6 +920,7 @@ def load_avp_api():
         MixerGraphBuilder=MixerGraphBuilder,
         AssumeVideoFormat=AssumeVideoFormat,
         Bsf=Bsf,
+        BroadcastMpegtsOutput=BroadcastMpegtsOutput,
         CudaToV210=CudaToV210,
         CudaTransform=CudaTransform,
         AudioMixer=AudioMixer,
@@ -860,6 +953,7 @@ def load_avp_api():
         OneToMany=OneToMany,
         Output=Output,
         OutputNb=OutputNb,
+        Pause=Pause,
         PreheatVideoRouter=PreheatVideoRouter,
         RawVideoFileCuda=RawVideoFileCuda,
         Realtime=Realtime,
@@ -878,13 +972,25 @@ def load_avp_api():
 AUDIO_CONTAINERS = frozenset({"mpegts", "flv", "mp4", "matroska", "mov"})
 
 
+def _playback_input_kwargs(pause_team: str, sync_team: str, *, frame_metadata,
+                           input_params: dict | None = None) -> dict:
+    """Args that give ``build_input`` a pause node and a seekable realtime team (studio playout)."""
+    return {
+        "pause_team": pause_team,
+        "sync_team": sync_team,
+        "input_params": {**(input_params or {}), "pause_team": pause_team},
+        "pause_params": {"pass_on_seek": False},
+        "frame_metadata": sorted(set(frame_metadata or ()) | set(PLAYBACK_FRAME_METADATA)),
+    }
+
+
 def infer_output_format(output: str, explicit_format: str | None = None) -> str:
     if explicit_format:
         return explicit_format
     lowered = output.lower()
     if lowered.startswith("rtmp://") or lowered.endswith(".flv"):
         return "flv"
-    if lowered.startswith("srt://") or lowered.endswith(".ts"):
+    if lowered.startswith(("srt://", "udp://")) or lowered.endswith(".ts"):
         return "mpegts"
     if lowered.endswith(".mp4"):
         return "mp4"
@@ -978,7 +1084,10 @@ def _make_builder(avp, api, options, *, canvas, fps, working_format, color: Colo
         defer_initial_routes=True, defer_output=True,
         keyframe_node=JANUS_KEYFRAME_NODE if options.janus_output else None,
         audio_router_node=options.audio_router_node or None,
-        cache_wipes_mb=options.wipe_cache_mb or None,
+        cache_wipes_mb=options.wipe_cache_mb or None, wipe_cache_format=options.wipe_cache_format,
+        wipe_cache_fallback=options.wipe_cache_fallback,
+        wipe_cache_headroom_mb=(options.wipe_cache_headroom_mb if options.wipe_cache_headroom_mb is not None else
+                                STRICT_WIPE_HEADROOM_MB if options.wipe_cache_fallback == "none" else None),
         working_format=("bgra" if metal else working_format), color=color,
         # Only name a non-default backend: callers that wrap MixerGraphBuilder pass their own.
         **({"backend": options.backend} if getattr(options, "backend", "cuda") != "cuda" else {}),
@@ -989,6 +1098,25 @@ def _kbps(bitrate: str) -> int:
     """``--bitrate`` in FFmpeg notation (``8M``, ``6000k`` or bit/s) as kbit/s."""
     scale = {"k": 1, "K": 1, "M": 1000}.get(bitrate[-1])
     return int(float(bitrate[:-1]) * scale) if scale else int(bitrate) // 1000
+
+
+def _ndi_input(source):
+    options = dict(NDI_INPUT_OPTIONS)
+    if source.extra_ips:
+        options["extra_ips"] = source.extra_ips
+    if source.alpha:
+        options["color_format"] = "bgra"  # keep one format when graphics turn opaque
+    timeout = NDI_READ_TIMEOUT_S
+    if source.capture_cadence == "on_change":
+        # The device polls the connection even during a blocking read. A negative
+        # packet timeout still keeps group restart on errors and the bounded probe.
+        options["disconnect_timeout"] = str(NDI_DISCONNECT_TIMEOUT_S)
+        timeout = -1
+        if not source.has_audio:
+            # One raw frame supplies all video parameters. Never wait for a second
+            # picture in stream discovery, or let an audio packet win that probe.
+            options.update(video_only="1", probesize="32")
+    return {"input_params": {"format": "libndi_newtek", "options": options}, "live_timeout": timeout}
 
 
 def _flag_renditions(options: MixerOptions, width: int, height: int) -> tuple:
@@ -1005,6 +1133,12 @@ def _hdr_metadata(r: "mixer_config.Rendition", target) -> dict | None:
     return hdr_metadata(r.tonemap_peak * 100, max_cll=r.max_cll, max_fall=r.max_fall) if target.transfer == "pq" else None
 
 
+def _is_srt_listener(url: str) -> bool:
+    """True when opening *url* waits for a peer (FFmpeg libsrt mode=listener; default is caller)."""
+    lower = url.lower()
+    return lower.startswith("srt://") and ("mode=listener" in lower or "mode=1" in lower)
+
+
 def _build_record_output(avp, api, edge: str, r: "mixer_config.Rendition", *, codec: str,
                          enc_format: str, color: dict, output_format=None, hdr_metadata=None,
                          prefix: str = "", group: str = OUTPUT_GROUP, failure_mode: str = "panic",
@@ -1012,14 +1146,16 @@ def _build_record_output(avp, api, edge: str, r: "mixer_config.Rendition", *, co
     """``force_fps -> assume_format -> nvenc -> mux -> output``, nodes named ``<prefix or id>_*``.
     An MXL target is packed to v210 on the GPU instead of encoded (``cuda_to_v210`` in place of
     ``assume_format -> nvenc``) and published as the video flow ``r.flow`` of the domain ``r.url``.
-    On the metal backend the frames are VideoToolbox CVPixelBuffers, not CUDA arrays.
-    *audio_edge* (an ``audio_mixer`` bus, fltp/48 kHz) is encoded alongside the picture and
-    muxed into the same file."""
+
+    *audio_edge*, when given, is an already-encoded audio bitstream (e.g. AAC) muxed alongside
+    the video into the same ``Output``; it is ignored for an MXL target (no audio in an MXL
+    video flow). On the metal backend the frames are VideoToolbox CVPixelBuffers."""
     name = lambda suffix: f"{prefix or r.id}_{suffix}"  # noqa: E731
     mxl = r.target == "mxl"
     if mxl and metal:
         raise NotImplementedError("metal: MXL renditions are not implemented yet")
     output_format = "mxl" if mxl else infer_output_format(r.target, output_format)
+    live_ts = output_format == "mpegts" and r.target.lower().startswith(("srt://", "udp://"))
     bitrate = f"{r.bitrate_kbps}k"
     profile = r.profile or (("main10" if enc_format in TEN_BIT_FORMATS else "main") if "hevc" in codec else "high")
     gop = max(1, round(r.fps)) * 2
@@ -1028,20 +1164,8 @@ def _build_record_output(avp, api, edge: str, r: "mixer_config.Rendition", *, co
     # enc_video show_keyframes; forced-idr makes NVENC's forced picture an IDR). MPEG-TS wraps the
     # large show timestamps the same way on both hosts; an MP4 or FLV would start months in.
     show = os.environ.get("AVP_CLOCK_ORIGIN") == "tai" and output_format == "mpegts"
-    audio_streams = []
-    audio_nodes = []
-    if audio_edge is not None:
-        # The encoder re-blocks the bus's fltp/48 kHz blocks to AAC's 1024-sample frames.
-        audio_streams = [name("audio_encoded")]
-        audio_nodes = [
-            ("ResampleAudio", {"name": name("audio_resample"), "src": audio_edge,
-                               "dst": name("audio_pcm"), "dst_sample_rate": 48_000,
-                               "dst_channel_layout": "stereo", "dst_sample_format": "fltp",
-                               "compensation": 0}),
-            ("EncAudio", {"name": name("audio_encoder"), "src": name("audio_pcm"),
-                          "dst": name("audio_encoded"), "codec": "aac",
-                          "options": {"b": "192k"}}),
-        ]
+    output_kind = "BroadcastMpegtsOutput" if live_ts else "Output"
+    output_params = {"video_bps": r.bitrate_kbps * 1000} if live_ts else {}
     add_nodes(avp, api, [
         # The MXL muxer writes each packet to the next grain, so force_fps's constant rate is the flow's.
         ("ForceFPS", {"name": name("fps"), "src": edge, "dst": name("fps"), "fps": mixer_config.rate_text(r.fps)}),
@@ -1059,12 +1183,12 @@ def _build_record_output(avp, api, edge: str, r: "mixer_config.Rendition", *, co
                                   "g": gop, "bf": 0, "preset": r.preset,
                                   "tune": "ll", "profile": profile, **dpb_options(r.dpb_size), **color,
                                   **({"forced-idr": 1} if show else {})}})]),
-        *audio_nodes,
-        # With audio, wait long enough for the other stream's packet to interleave them.
-        ("Mux", {"name": name("mux"), "src": [name("encoded"), *audio_streams], "dst": name("muxed"),
-                 "ts_sort_wait": 100 if audio_streams else 0,
+        ("Mux", {"name": name("mux"),
+                 "src": [name("encoded"), audio_edge] if audio_edge and not mxl else [name("encoded")],
+                 "dst": name("muxed"), "ts_sort_wait": 0,
                  **({"show_time": True} if show else {})}),
-        ("Output", {"name": name("output"), "src": name("muxed"), "url": r.url if mxl else r.target,
+        (output_kind, {**output_params,
+                    "name": name("output"), "src": name("muxed"), "url": r.url if mxl else r.target,
                     "format": output_format, **({"options": {"video_flow_id": r.flow}} if mxl else {}),
                     "auto_restart": failure_mode}),
     ], group=group)
@@ -1076,9 +1200,23 @@ def _rendition_target(r, working_format, color, backend="cuda"):
     return codec, rendition_color(color, codec, r.color or None, r.tonemap)
 
 
+RECORD_AUDIO_BITRATE_KBPS = 192
+
+
+def _records_audio(r: "mixer_config.Rendition", output_format) -> bool:
+    """A record rendition takes the program audio only if its container can carry a second stream."""
+    if r.target in ("janus", "mxl"):
+        return False
+    if infer_output_format(r.target, output_format) in AUDIO_CONTAINERS:
+        return True
+    log.warning("rendition %s: %s is an elementary stream without audio; the program audio is not muxed",
+                r.id, r.target)
+    return False
+
+
 def _build_renditions(avp, api, options: MixerOptions, renditions, feeds, *,
                       canvas, working_format: str, color: Color | str = "sdr", backend=None, held=None,
-                      audio_edges: Mapping[str, str] | None = None):
+                      program_audio_edge: str | None = None, deferred_groups: list[str] | None = None):
     """One encoder per rendition, all fed from the single composited program.
 
     The compositor renders once at the canvas rate, so an extra rendition costs an
@@ -1089,6 +1227,8 @@ def _build_renditions(avp, api, options: MixerOptions, renditions, feeds, *,
     the constant rate. *feeds* maps a rendition feed (dirty/clean) to its program
     edge; a plain edge serves every feed. With a list as *held*, the Janus outputs are built held and
     their prefixes appended to it, for the application to release when the show has settled.
+    With a list as *deferred_groups*, SRT listener record chains append LISTEN_OUTPUT_GROUP
+    so the application can start them after setReady (their Output open waits for a caller).
 
     A rendition is optional to the show: whatever hands the program to one drops the frame its
     edge has no room for instead of waiting, so a rendition whose nodes are stopped, or too slow,
@@ -1125,11 +1265,50 @@ def _build_renditions(avp, api, options: MixerOptions, renditions, feeds, *,
                 readers[-1], [transform_output(dst, width, height, sw_format=working_format, drop=True)
                               for (width, height), dst in sized.items()],
                 hwaccel=HWACCEL, name="transform_renditions" + suffix, group=OUTPUT_GROUP, on_error="panic")))
+    # One shared AAC encode of the program audio bus feeds every record/SRT/RTMP rendition (those
+    # whose target isn't "janus" or "mxl"); Janus renditions get their own opus/RTP leg elsewhere.
+    # program_audio_edge is already fltp stereo @ 48 kHz, which AAC accepts, but the mixer's block
+    # sizes are not AAC's frame_size (1024). Without a ResampleAudio ahead of EncAudio, FFmpeg
+    # rejects a non-last frame of the wrong size ("frame_size (1024) was not respected") and the
+    # encoder's auto_restart=panic takes the whole show down -- seen live on a camera-mixer SRT
+    # output during wipe preload. EncAudio tells the resampler its frame_size after open.
+    record_audio_edges: dict[str, str] = {}
+    record_renditions = [r for r in renditions if _records_audio(r, options.output_format)]
+    # SRT mode=listener Output open waits for a caller; those chains (and AAC when it only
+    # feeds them) live in LISTEN_OUTPUT_GROUP and start after setReady.
+    listen_record = [r for r in record_renditions if _is_srt_listener(r.target)]
+    audio_group = LISTEN_OUTPUT_GROUP if record_renditions and len(listen_record) == len(record_renditions) else OUTPUT_GROUP
+    if program_audio_edge and record_renditions:
+        audio_pcm_edge = "program_record_audio_pcm"
+        audio_enc_edge = "program_record_audio_enc"
+        avp.addNode(api.ResampleAudio({
+            "name": "program_record_audio_resample", "src": program_audio_edge, "dst": audio_pcm_edge,
+            "dst_sample_rate": 48_000, "dst_channel_layout": "stereo", "dst_sample_format": "fltp",
+            "compensation": 0, "group": audio_group, "auto_restart": "panic",
+        }))
+        avp.addNode(api.EncAudio({
+            "name": "program_record_audio_encoder", "src": audio_pcm_edge, "dst": audio_enc_edge,
+            "codec": "aac", "options": {"b": f"{RECORD_AUDIO_BITRATE_KBPS}k"},
+            "group": audio_group, "auto_restart": "panic",
+        }))
+        if len(record_renditions) > 1:
+            branches = [f"{r.id}_record_audio" for r in record_renditions]
+            avp.addNode(api.Split({
+                "name": "split_record_audio", "src": audio_enc_edge, "dst": branches,
+                "group": audio_group, "on_error": "panic", "drop": True,
+            }))
+            record_audio_edges = dict(zip((r.id for r in record_renditions), branches))
+        else:
+            record_audio_edges = {record_renditions[0].id: audio_enc_edge}
     listeners = []
+    deferred_outputs = False
     metal = getattr(backend, "name", "") == "metal"
     for r in renditions:
         codec, target = _rendition_target(r, working_format, color,
                                           getattr(backend, "name", "cuda"))
+        listen = r.target not in ("janus", "mxl") and _is_srt_listener(r.target)
+        scale_group = LISTEN_OUTPUT_GROUP if listen else OUTPUT_GROUP
+        deferred_outputs = deferred_outputs or listen
         if metal:
             # The canvas already is the encoder's input: BGRA VideoToolbox frames straight from
             # the Metal compositor. h264_videotoolbox takes NV12 only, and HDR needs a tone-map/
@@ -1147,7 +1326,7 @@ def _build_renditions(avp, api, options: MixerOptions, renditions, feeds, *,
             scaled = f"program_scaled_{r.id}"
             # Named scale_<id> for the size it used to change; it converts color and storage only.
             avp.addNode(api.FilterVideo({
-                "name": f"scale_{r.id}", "src": edges[r.id], "dst": scaled, "hwaccel": HWACCEL, "group": OUTPUT_GROUP,
+                "name": f"scale_{r.id}", "src": edges[r.id], "dst": scaled, "hwaccel": HWACCEL, "group": scale_group,
                 "threads": backend.graph_threads,
                 "graph": backend.conversion(target, enc_format, source=color, source_format=working_format,
                                             tonemap=r.tonemap or "clip", hdr_peak=r.tonemap_peak * 100,
@@ -1161,7 +1340,11 @@ def _build_renditions(avp, api, options: MixerOptions, renditions, feeds, *,
             _build_record_output(avp, api, scaled, r, codec=codec, enc_format=enc_format,
                                  color=target.tags, output_format=options.output_format,
                                  hdr_metadata=_hdr_metadata(r, target), metal=metal,
-                                 audio_edge=(audio_edges or {}).get(r.id))
+                                 audio_edge=record_audio_edges.get(r.id),
+                                 group=LISTEN_OUTPUT_GROUP if listen else OUTPUT_GROUP)
+            continue
+        if metal:
+            raise NotImplementedError("metal: Janus renditions are not implemented yet")
             continue
         if metal:
             raise NotImplementedError("metal: Janus renditions are not implemented yet")
@@ -1179,15 +1362,21 @@ def _build_renditions(avp, api, options: MixerOptions, renditions, feeds, *,
             dpb_size=r.dpb_size, hold=held is not None))
         if held is not None:
             held.append("janus" if len(listeners) == 1 else f"janus_{r.id}")
+    if deferred_outputs and deferred_groups is not None and LISTEN_OUTPUT_GROUP not in deferred_groups:
+        deferred_groups.append(LISTEN_OUTPUT_GROUP)
     return RtcpFeedbackGroup(listeners) if len(listeners) > 1 else next(iter(listeners), None)
 
 
-def _application(avp, mixer, options: MixerOptions, input_edges, listener, **extra) -> MixerApplication:
+def _application(avp, mixer, options: MixerOptions, input_edges, listener, *, renditions, **extra) -> MixerApplication:
+    srt_destinations = tuple((f"{r.id}_output", r.target, mux_rate(r.bitrate_kbps * 1000))
+                             for r in renditions if r.target.lower().startswith("srt://")
+                             and infer_output_format(r.target, options.output_format) == "mpegts")
     return MixerApplication(
-        avp=avp, mixer=mixer, input_edges=tuple(input_edges),
+        avp=avp, mixer=mixer, input_edges=tuple(input_edges), srt_destinations=srt_destinations,
         input_groups=tuple(_input_group(index) for index in range(len(input_edges))),
         rtcp_feedback_listener=listener, preheat_timeout_sec=options.preheat_timeout_sec,
         wipe_file=options.wipe_file, dmabuf_rest=options.dmabuf_rest, wipe_cache_mb=options.wipe_cache_mb,
+        wipe_cache_fallback=options.wipe_cache_fallback,
         cut_latency_encoder=options.cut_latency_encoder, prewarm_cut_scenes=options.prewarm_cut_scenes,
         start_stable_sec=options.start_stable_sec, start_stable_timeout_sec=options.start_stable_timeout_sec,
         control_port=options.remote_control_port, **extra)
@@ -1350,26 +1539,53 @@ def _build_from_config(options: MixerOptions, cfg: "mixer_config.MixerConfig", a
                     pool_frames=cfg.raw_pool_frames, color=source.color, **file_params)
             else:
                 ndi = source.kind == "ndi"
-                if ndi:
+                network = not ndi and is_live_input(source.location)
+                if ndi or network:
                     restarting_inputs.append(f"input_{index}")
                 still = source.alpha and source.alpha_params.still
                 key_fill = alpha_inputs.is_key_fill(source)
                 # The pixel format that sends an alpha source to the fallback chain, None on the native one.
                 unread = alpha_inputs.fallback_layout(source) if source.alpha and not key_fill else None
                 alpha_decoder = alpha_inputs.decoder_params(source, cfg, native=unread is None) if source.cpu_decoded else {}
-                # One realtime team a source: its audio's, or a key and fill pair's two chains.
-                sync_team = (f"input_{index}_av_sync" if source.has_audio or ndi else
-                             alpha_inputs.pair_team(index) if key_fill else None)
+                # Playback teams skip stills and key/fill; pair_team covers a key and fill pair's two chains.
+                sync_team, pause_team = chain_teams(
+                    index, source,
+                    playback_control=options.playback_control and not still and not key_fill)
+                if sync_team is None and key_fill:
+                    sync_team = alpha_inputs.pair_team(index)
+                input_kwargs = (_ndi_input(source) if ndi else
+                                {"live_timeout": LIVE_READ_TIMEOUT_S} if network else
+                                alpha_inputs.sequence_input(source))
+                if pause_team:
+                    playback = _playback_input_kwargs(
+                        pause_team, sync_team,
+                        input_params=(input_kwargs or {}).get("input_params"),
+                        frame_metadata=file_params["frame_metadata"])
+                    playback = {**(input_kwargs or {}), **playback}
+                else:
+                    playback = {
+                        **(input_kwargs or {}),
+                        **({} if sync_team is None else {"sync_team": sync_team}),
+                    }
+                # Live network feeds (NDI, SRT): arrival-paced with a frame of jitter buffer, and
+                # resynced when frames run ahead of a stale slow-start anchor. Backlog drop (flushing
+                # queued pictures down to min_buffered) stays video-only: with audio the shared team
+                # would flush pictures from audio queued in its own chain (untested).
+                live_realtime = (
+                    {"realtime_params": {"jitter_margin": fps_den / fps_num,
+                                         "initial_jitter_margin": fps_den / fps_num,
+                                         "discontinuity_threshold": NDI_EARLY_RESYNC_S,
+                                         "fixed_max_buffered": FIXED_BACKLOG_MAX_S,
+                                         **({} if source.has_audio else {
+                                             "input_ts_queue": f"input_{index}_packets",
+                                             "intermediate_queues": [f"input_{index}_video_packets"],
+                                             "max_buffered": NDI_BACKLOG_MAX * fps_den / fps_num,
+                                             "min_buffered": NDI_BACKLOG_KEEP * fps_den / fps_num})}}
+                    if ndi or network else {})
                 edge, audio_edge = build_input(
                     avp, api, str(index), source.location, continuous_loop=True,
                     **({"decoder_pixel_format": "?videotoolbox"}
                        if getattr(options, "backend", "cuda") == "metal" else {}),
-                    **({"input_params": {"format": "libndi_newtek", "options": {
-                        **NDI_INPUT_OPTIONS, **({"extra_ips": source.extra_ips} if source.extra_ips else {}),
-                        # A sender with alpha is asked for BGRA always: left to choose, the receiver
-                        # changes format when the sender's frames turn opaque, which restarts the source.
-                        **({"color_format": "bgra"} if source.alpha else {})}},
-                        "live_timeout": NDI_READ_TIMEOUT_S} if ndi else alpha_inputs.sequence_input(source)),
                     # NVDEC drops alpha: an alpha source decodes in software, in its codec's own
                     # format (argb, yuva444p12...), and its frames go to the GPU as they are after its
                     # chain. NDI's packed 4:2:2 (UYVY) is no codec NVDEC has: its frames go the same way.
@@ -1382,18 +1598,12 @@ def _build_from_config(options: MixerOptions, cfg: "mixer_config.MixerConfig", a
                     decoded_ahead=(alpha_inputs.decoded_ahead(source, cfg, alpha_decoder) if alpha_decoder
                                    else cfg.decoded_frames_ahead),
                     # realtime measures and drops a backlog as a member of a team, also one of its own.
-                    has_audio=source.has_audio, sync_team=sync_team,
-                    # Not with audio: its realtime node gets the same parameters and shares the team,
-                    # and audio queued in its own chain would flush the pictures with it (untested).
-                    **({"realtime_params": {"jitter_margin": fps_den / fps_num, "initial_jitter_margin": fps_den / fps_num,
-                                            "discontinuity_threshold": NDI_EARLY_RESYNC_S,
-                                            **({} if source.has_audio else {
-                                                "input_ts_queue": f"input_{index}_packets",
-                                                "intermediate_queues": [f"input_{index}_video_packets"],
-                                                "max_buffered": NDI_BACKLOG_MAX * fps_den / fps_num,
-                                                "min_buffered": NDI_BACKLOG_KEEP * fps_den / fps_num})}} if ndi else {}),
+                    has_audio=source.has_audio,
+                    **live_realtime,
                     # A still is one picture: its file is read once, and nothing restarts at its end.
-                    **{**file_params, **({"loop": False, "auto_restart": None} if still else {})})
+                    **{**file_params,
+                       **({"loop": False, "auto_restart": None} if still else {}),
+                       **playback})
                 if audio_edge:
                     audio_edges.append((source.id, audio_edge))
                 if key_fill:
@@ -1464,9 +1674,12 @@ def _build_from_config(options: MixerOptions, cfg: "mixer_config.MixerConfig", a
             # The reusable builder shares conversion and fan-out for identical edges.
             mixer.add_source(mixer_config.alias_name(source.id, k), pre_otm_edge=edge,
                              input_group=group, picture=source.picture,
-                             # A lost MXL flow or NDI sender restarts the source's group, whose EOF
-                             # would otherwise end a program showing only such sources for good.
-                             reconnects=(source.width, source.height) if source.kind in ("mxl", "ndi") else None,
+                             # A lost MXL flow, NDI sender or live SRT camera restarts the source's
+                             # group, whose EOF would otherwise end a program showing only such
+                             # sources for good.
+                             reconnects=((source.width, source.height)
+                                         if source.kind in ("mxl", "ndi")
+                                         or source.location.lower().startswith("srt://") else None),
                              fan_out_loop=_pacing_loop(index) if cfg.source_fan_out == "event_loop" else None,
                              # An alpha layer (canvas.alpha_layer yuva) is the canvas's own colour.
                              color=None if source.filter_graph else cfg.out_color if alpha_layer else source.color,
@@ -1642,39 +1855,57 @@ def _build_from_config(options: MixerOptions, cfg: "mixer_config.MixerConfig", a
         return json.dumps({"outputs": overlay_on}) + "\n"
 
     avp.registerControlCommand("mixer.debug_overlay", debug_overlay, True)
+    pads = source_pads(cfg.sources, external=set(external),
+                       playback_control=options.playback_control, raw_upload=cfg.raw_upload)
+    source_hints = {s.id: {"url": s.location, "loop": s.loop}
+                    for s in cfg.sources if pads[s.id].kind in SETTABLE_KINDS}
+    browser_urls = {s.id: s.location for s in cfg.sources if pads[s.id].kind == "browser"}
+    register_source_commands(avp, SourceController(
+        avp, pads, mixer=MIXER_NAME, control_port=options.remote_control_port,
+        allowed_urls=options.source_urls, hints=source_hints, browser_urls=browser_urls))
+    if browsers and options.dmabuf_rest:
+        register_browser_commands(avp, BrowserController(
+            dmabuf_rest=options.dmabuf_rest,
+            browser_ids=(source.id for source in browsers.values()), mixer=MIXER_NAME,
+            urls=browser_urls))
     held = []
+    deferred_output_groups: list[str] = []
     # Purge idle imports left by the capture pool's start-up churn.
     # macOS browser inputs are IOSurface sources, not dma-buf importers, and their publisher
     # connects to the source's socket: there is no dma-browser REST service to poll or repaint.
     metal_browser = getattr(options, "backend", "cuda") == "metal"
     importers = () if metal_browser else tuple(f"input_{index}_to_cuda" for index in browsers)
-    # The program audio bus feeds each file rendition's mux and, with Janus, the program output:
-    # an edge has one consumer, so split it when more than one reads it.
-    record_audio: dict[str, str] = {}
-    janus_audio_edge = program_audio_edge
+    # The program audio bus (audio_mixer_program) is read by at most one node directly; the engine
+    # rejects a second ("Edge connected to other node!"). Renditions beyond the legacy single audio
+    # leg that opt into their own audio_port (e.g. "hdr") get the literal same program audio,
+    # duplicated: they encode the same composite as every other rendition, so they hear the same
+    # mix, not an independent one (that is what distinguishes them from an AUX bus, which has its
+    # own compositor and its own bus above). A record/SRT/RTMP rendition wanting the same program
+    # audio (_build_renditions's audio_edge) is just another such consumer. One Split, named branch
+    # per consumer, covers all of them; with only one consumer total, nothing needs to change
+    # (reading the bus edge directly is safe then: wire_audio_mixer mirrors "outputs" into the
+    # node's "dst", which is what the dependency sort tracks).
+    record_audio_src = None
     if program_audio_edge:
-        records = [r for r in renditions if r.target not in ("janus", "mxl")]
-        audio_records = []
-        for r in records:
-            if infer_output_format(r.target, options.output_format) in AUDIO_CONTAINERS:
-                audio_records.append(r)
-            else:
-                log.warning("rendition %s: %s is an elementary stream without audio; the program audio is not muxed",
-                            r.id, r.target)
-        # A rendition id is also the prefix of its audio nodes, which the Janus audio nodes share.
-        if options.janus_output and any(r.id == "janus" for r in audio_records):
-            raise mixer_config.ConfigError("a file rendition may not be named \"janus\" with janus_output: "
-                                           "its audio nodes would collide with the Janus audio output's")
-        readers = [r.id for r in audio_records] + (["janus"] if options.janus_output else [])
-        if len(readers) > 1:
-            branches = [f"program_audio_{name}" for name in readers]
-            avp.addNode(api.Split({"name": "split_program_audio_inputs", "src": program_audio_edge,
-                                   "dst": branches, "group": OUTPUT_GROUP, "on_error": "panic",
-                                   "drop": True}))
-            record_audio = dict(zip((r.id for r in audio_records), branches))
-            janus_audio_edge = branches[-1] if options.janus_output else None
-        else:
-            record_audio = {r.id: program_audio_edge for r in audio_records}
+        duplicates = [r for r in cfg.renditions if r.audio_port] if options.janus_output else []
+        wants_record_audio = any(_records_audio(r, options.output_format) for r in renditions)
+        consumers = len(duplicates) + (1 if options.janus_output else 0) + (1 if wants_record_audio else 0)
+        if consumers > 1:
+            branches = [f"janus_audio_{r.id}_src" for r in duplicates]
+            if wants_record_audio:
+                record_audio_src = "program_record_audio_src"
+                branches = branches + [record_audio_src]
+            main_branch = program_audio_edge + "_split"
+            avp.addNode(api.Split({
+                "name": "split_program_audio", "src": program_audio_edge,
+                "dst": branches + ([main_branch] if options.janus_output else []),
+                "group": OUTPUT_GROUP, "on_error": "panic",
+                "drop": True,   # a stopped audio output loses its own audio and holds back no other
+            }))
+            if options.janus_output:
+                program_audio_edge = main_branch
+        elif wants_record_audio:
+            record_audio_src = program_audio_edge
     if options.cuda_ipc_output:
         from pyplumber.node import InternalNode
         sink_type = type("CudaIpcSink", (InternalNode,), {"TYPE": "cuda_ipc_sink"})
@@ -1686,36 +1917,21 @@ def _build_from_config(options: MixerOptions, cfg: "mixer_config.MixerConfig", a
                                      working_format=("bgra" if getattr(options, "backend", "cuda") == "metal"
                                                      else cfg.working_format),
                                      color=cfg.out_color, backend=mixer.backend, held=held,
-                                     audio_edges=record_audio)
-    else:
-        listener = None   # a metal monitor-only show has no encoder
-    if janus_audio_edge and options.janus_output:
+                                     program_audio_edge=record_audio_src,
+                                     deferred_groups=deferred_output_groups)
+    if program_audio_edge and options.janus_output:
         from .janus import JanusAudioConfig, build_janus_audio_output
-        # Renditions beyond the legacy single audio leg that opt into their own audio_port (e.g.
-        # "hdr") get the literal same program audio, duplicated: they encode the same composite as
-        # every other rendition, so they hear the same mix, not an independent one (that is what
-        # distinguishes them from an AUX bus, which has its own compositor and its own bus above).
-        duplicates = [r for r in cfg.renditions if r.audio_port]
-        if duplicates:
-            # Reading the bus edge directly is safe because wire_audio_mixer mirrors "outputs"
-            # into the node's "dst", which is what the dependency sort tracks.
-            branches = [f"janus_audio_{r.id}_src" for r in duplicates]
-            avp.addNode(api.Split({
-                "name": "split_program_audio", "src": janus_audio_edge,
-                "dst": [janus_audio_edge + "_split", *branches], "group": OUTPUT_GROUP, "on_error": "panic",
-                "drop": True,   # a stopped audio output loses its own audio and holds back no other
-            }))
-            janus_audio_edge = janus_audio_edge + "_split"
-            for r, branch in zip(duplicates, branches):
-                build_janus_audio_output(
-                    avp, api, branch,
-                    JanusAudioConfig(host=options.janus_host, audio_port=r.audio_port),
-                    group=OUTPUT_GROUP, prefix=f"janus_audio_{r.id}")
+        for r in duplicates:
+            build_janus_audio_output(
+                avp, api, f"janus_audio_{r.id}_src",
+                JanusAudioConfig(host=options.janus_host, audio_port=r.audio_port),
+                group=OUTPUT_GROUP, prefix=f"janus_audio_{r.id}")
         build_janus_audio_output(
-            avp, api, janus_audio_edge,
+            avp, api, program_audio_edge,
             JanusAudioConfig(host=options.janus_host),
             group=OUTPUT_GROUP, prefix="janus_audio")
-    return _application(avp, mixer, options, input_edges, listener, compositor_inputs=tuple(compositor_inputs),
+    return _application(avp, mixer, options, input_edges, listener, renditions=() if options.cuda_ipc_output else renditions,
+                        compositor_inputs=tuple(compositor_inputs),
                         routed_inputs=False, held_outputs=tuple(held), browser_importers=importers,
                         wipe_files=tuple(w.path for w in cfg.wipes),
                         browser_processes=tuple(browser_processes),
@@ -1723,7 +1939,8 @@ def _build_from_config(options: MixerOptions, cfg: "mixer_config.MixerConfig", a
                         browser_input_edges=() if metal_browser else tuple(input_edges[i] for i in browsers),
                         delivery_monitor=True,
                         aux_buses=aux, audio_edges=tuple(audio_edges), optional_input_edges=tuple(optional_input_edges),
-                        restarting_inputs=tuple(restarting_inputs), input_slots=input_slots)
+                        restarting_inputs=tuple(restarting_inputs), input_slots=input_slots,
+                        deferred_output_groups=tuple(deferred_output_groups))
 
 
 def _startup_result(error=None):

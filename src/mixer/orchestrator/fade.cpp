@@ -124,12 +124,14 @@ void MixerOrchestrator::leverTo(double position, std::optional<double> span_ms) 
                 beginCrossfade(scene, take.duration_sec, take.curve, take.dip, monotonicNs(), /*manual=*/true);
             } else {
                 // Checked before the take begins: a take that fails clears the Preview.
-                if (!state_->wipeSubgraph() || !state_->wipeChainStaysRunning() ||
-                    !InstanceSharedObjects<avp::clipcache::ClipCache>::get(
-                        nodes_->instanceData(), state_->wipe_cache_store)->cached(take.wipe_file)) {
+                const std::string why = !state_->wipeSubgraph() ? "mixer: wipe requires the wipe subgraph"
+                    : !state_->wipeChainStaysRunning() ? "mixer: the lever wipes only cached clips, not " + take.wipe_file
+                    : InstanceSharedObjects<avp::clipcache::ClipCache>::get(
+                          nodes_->instanceData(), state_->wipe_cache_store)->unavailable(take.wipe_file);
+                if (!why.empty()) {
                     state_->lever.release();   // one error for the gesture, not one per position
-                    throw Error(state_->wipeSubgraph() ? "mixer: the lever wipes only cached clips, not " + take.wipe_file
-                                                       : "mixer: wipe requires the wipe subgraph");
+                    throw Error(why.rfind("mixer: ", 0) == 0 ? why
+                                : "mixer: the lever wipes only cached clips, not " + take.wipe_file + ": " + why);
                 }
                 armWipe(scene, take.wipe_file, std::nullopt);
             }
@@ -383,7 +385,8 @@ int MixerOrchestrator::selectProgram(const std::vector<const av::VideoFrame*>& f
         // of a tick, whichever slot's comes first; the keys follow on the same schedule (TakeClock).
         const int program = state_->pgmSourceSwitcherIndex();
         const auto background = wipeBackground(state_->take_schedule, state_->wipe_switched, pts(program),
-                                               target_pts, destinationReady(frames[target]), last_ns);
+                                               target_pts, destinationReady(frames[target]), last_ns,
+                                               state_->wipe_switch_at);
         if (background.preview != state_->wipe_switched) {
             state_->wipe_switched = background.preview;
             applySceneControls(background.preview ? state_->scenes.at(state_->transition_scene_name)
@@ -394,7 +397,7 @@ int MixerOrchestrator::selectProgram(const std::vector<const av::VideoFrame*>& f
     } else if (mode == MixerState::TransitionMode::Wipe &&
                state_->take_phase == MixerState::TakePhase::Wipe && !state_->wipe_switched &&
                destinationReady(frames[target]) && target_pts >= last_ns &&
-               target_pts >= state_->take_start_ns + state_->take_duration_ns / 2) {
+               target_pts >= state_->take_start_ns + std::llround(state_->take_duration_ns * state_->wipe_switch_at)) {
         state_->wipe_switched = true;
         // The keys going with a wipe clip switch where the background does, under the clip.
         startTakeClock(target_pts == last_ns

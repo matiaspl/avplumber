@@ -191,6 +191,65 @@ Recommended options for displaying live video:
 -   negative\_time\_tolerance: 0.001 - 0.02 depending on clock precision of your system
 -   jitter\_margin: 0.1 or some more
 
+### `clip_cache`
+
+Keep short clips on the GPU for replay or scrubbing. Set `cache` to the shared
+store name, `budget_mb` to the payload budget in MiB, and `fps` to the output
+tick rate. Send `load` with the clip path, then feed frames with their original
+PTS followed by an end marker. Send `play` with the same path for a take.
+Both storage formats preserve every tick, including fully transparent frames.
+
+-   `cache_format=raw` (default) retains the decoded frames.
+-   `cache_format=nvjpeg` requires a CUDA RGBA input, a build with
+    `HAVE_CUDA=1 HAVE_NVCC=1 HAVE_NVJPEG=1`, and hardware JPEG decoding.
+    On load the device encodes RGB as lossy quality 95 JPEG with 4:4:4
+    chroma and keeps alpha losslessly. Fully transparent frames need only
+    metadata. An opaque frame needs only JPEG. Each bitstream is retrieved
+    to pinned host memory, checked (SOI first, EOI last, three 4:4:4
+    components of the frame's size) and uploaded on the codec's own
+    stream; the loader then decodes every stored frame once with the
+    playback decoder. A rejection is never retried.
+-   `fallback` says what a clip becomes when a frame cannot be compressed.
+    `raw` (default): a rejected frame alone stays raw, at its index and
+    PTS; any other codec failure leaves the rest of that clip raw;
+    compression resumes with the next clip. `none` (requires
+    `cache_format=nvjpeg`): the clip fails whole at that frame. It holds no
+    frames and no memory, nothing is ever kept raw, no other clip is
+    evicted to make room (a clip over `budget_mb` fails instead), and a
+    take of it is refused before it begins, with the reason: `mixer.wipe`
+    fails with `mixer: wipe clip unavailable: <path>: <reason>`, the lever
+    with `mixer: the lever wipes only cached clips, not <path>: <reason>`.
+    The reason is `failed to cache at frame <n>: <error>`, `not cached` or
+    `still loading`.
+-   `vram_headroom_mb` (default 0): free device memory a new allocation of
+    the cache must leave; a clip that would take it fails (`none`) or is
+    not cached (`raw`).
+-   `budget_mb=0` (only with `fallback=none`): no fixed budget. The library
+    takes what it needs and `vram_headroom_mb` alone bounds it; `status`
+    then reports `budget` `library` and `budget_bytes` null (with a fixed
+    budget: `budget` `fixed` and `budget_bytes` the cap), and always
+    `headroom_bytes`, the `vram_headroom_mb` of an `nvjpeg` cache.
+    pyplumber's mixer builder passes 0 under `--wipe-cache-fallback none` (any `--wipe-cache-mb` other than 0
+    only turns the cache on) with `--wipe-cache-headroom-mb` defaulting to
+    1024 there.
+-   An unrecoverable playback error requests a transparent frame at the
+    original tick and increments `decode_errors`.
+
+Compressed frames are packed into slabs (one granule, 2 MiB, growing to
+8 MiB), separate for bitstreams and alpha planes, that one clip owns; a
+clip's `bytes` is the device memory of its slabs, which is what the
+driver takes for them. A raw frame counts its picture size.
+
+The `status` object shows `requested_format`, `fallback`, actual
+`cache_format` (`raw`, `nvjpeg` or `mixed`), `bytes` (what the budget
+counts), `payload_bytes`, `raw_bytes` (the decoded size of what is held),
+`raw_frames`, `rejections` (frames the playback decoder or the bitstream
+check refused while loading), `decode_errors`, and `failed_clips`: one
+`{"path", "frame", "error"}` per clip that failed under `fallback=none`,
+until it is loaded again or forgotten. Each entry in `clips` reports its
+`format`, `bytes`, `payload_bytes`, `raw_bytes`, `raw_frames`, frame count
+and `complete`. Codec buffers, frame pools and metadata are not counted.
+
 ### `demux`
 
 1 input, many outputs: `av::Packet`
@@ -919,6 +978,28 @@ Format of text seek table: values as above separated by space, each record in on
 
 Pending seek-table entries are flushed and the canonical seek-table links are
 published when a finite input reaches EOF, including a final partial batch.
+
+### Broadcast MPEG-TS output in PyPlumber
+
+Connect encoded streams through `Mux`, then use `BroadcastMpegtsOutput` from
+`pyplumber.node` on the muxed edge. It configures the native `output` node with
+a 20 ms PCR period and a constant transport rate of `max(14000000, video_bps * 7 // 4)`.
+For SRT, keep the sender context open while the graph runs. The local UDP writer
+paces seven TS packets per datagram. The SRT process copies those bytes across
+caller or listener connections. A worker that remuxes after the graph must apply
+`pyplumber.mpegts_transport.mux_options` at that final mux.
+
+```python
+from pyplumber.node import BroadcastMpegtsOutput
+from pyplumber.srt_wire import srt_sender
+
+with srt_sender(destination) as wire:
+    avp.addNode(BroadcastMpegtsOutput({
+        "name": "program_output", "src": "program_muxed", "group": "output",
+        "url": wire, "video_bps": 8_000_000,
+    }))
+    run_show(avp)
+```
 
 ### `jack_sink`
 
@@ -1798,6 +1879,15 @@ Parameters, in addition:
     of wake-ups a second. Each input's queue must hold what arrives within one interval.
     `node.object.get <node> status` reports the setting and `input_passes`, how often
     the thread has looked.
+-   `never_ends` (bool, default `true` for a node with `mixer`, a scene slot or an AUX bus,
+    unless it has `peer_demand`; else `false`) - `false`: once the stream of every input drawn
+    has ended, the node sends the end of stream and draws nothing more, as a render of files
+    needs. `true`: it goes on, drawing the inputs' last pictures at every tick until their
+    frames return (a camera whose input group restarts ends its stream and is back seconds
+    later). `status` counts these occasions as `playout.outlived_ends`.
+-   `silent_input_ms` (float, default for a scene slot the longer of 250 and two `latency_ms`,
+    else `0`: off) - an input without a picture that gives no frame for this long is not waited
+    for by a tick or a scene load, until it gives a frame
 -   `gpu_handoff` (bool, default `true`) - hand each frame on once its draw is queued, without
     waiting for the GPU: the next tick waits for the draw before it (normally long finished) and
     the source frames a draw reads stay held until then. Consumers order on the frame's CUDA
