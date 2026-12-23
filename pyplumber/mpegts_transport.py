@@ -22,7 +22,11 @@ def paced_udp_url(url, rate):
     query = dict(parse_qsl(parsed.query, keep_blank_values=True))
     # FFmpeg's sender drops from its schedule any sleep overshoot beyond the burst allowance. With
     # one datagram of it, macOS fell behind the mux rate until the send queue filled; 20 ms held it.
-    query.update(pkt_size=1316, bitrate=rate, burst_bits=rate // 50, buffer_size=8388608)
+    # The muxer pads a gap in its input (a slow start, a stall) with that much time of null packets at
+    # once. Sent at the mux rate they would stay queued, and the output late by the gap, for good: a
+    # quarter more drains a 2 s backlog in 8 s. A short fifo_size is no cure: the padding overflows it.
+    pace = rate * 5 // 4
+    query.update(pkt_size=1316, bitrate=pace, burst_bits=pace // 50, buffer_size=8388608)
     return parsed._replace(query=urlencode(query)).geturl()
 
 

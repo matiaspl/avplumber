@@ -320,7 +320,7 @@ def test_broadcast_ts_network_rendition_uses_encoder_bitrate():
         assert out["options"]["pcr_period"] == 20
         assert out["options"]["muxrate"] == 21_000_000
         if protocol == "udp":
-            assert "bitrate=21000000" in out["url"] and not app.srt_destinations
+            assert "bitrate=26250000" in out["url"] and not app.srt_destinations
         else:
             assert app.srt_destinations == (("program_output", target, 21_000_000),)
 
@@ -349,7 +349,7 @@ def test_srt_start_failure_closes_pacer(monkeypatch):
         app.start()
     assert lifecycle == ["srt://127.0.0.1:9010", "closed"]
     assert any('node.param.set program_output url "udp://127.0.0.1:9123?' in cmd
-               and "bitrate=14000000" in cmd for cmd in app.avp.commands)
+               and "bitrate=17500000" in cmd for cmd in app.avp.commands)
 
 
 def test_host_sync_stamps_record_outputs_on_show_time(monkeypatch):
