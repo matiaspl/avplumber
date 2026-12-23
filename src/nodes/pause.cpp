@@ -3,7 +3,7 @@
 #include "../PauseControlTeam.hpp"
 #include "../RealTimeTeam.hpp"
 
-template<typename T> class Pause: public NodeSISO<T, T>, public NonBlockingNode<Pause<T>>, public IInputReset {
+template<typename T> class Pause: public NodeSISO<T, T>, public NonBlockingNode<Pause<T>>, public IInputReset, public IInputsObjects {
 protected:
     std::shared_ptr<PauseControlTeam> team_;
     Event wake_paused_;
@@ -63,6 +63,13 @@ public:
     virtual void resetInput() override {
         if (pass_on_seek_)
             pass_single_ = true;
+        wake_paused_.signal();
+    }
+    // {"pass_next": true}: let the next frame through although the team is paused, whatever
+    // pass_on_seek says. Set after a seek, it shows the frame sought.
+    void setObject(const std::string key, const Parameters& value) override {
+        if (key != "pass_next") throw Error("pause: unknown object key: " + key);
+        pass_single_ = value.get<bool>();
         wake_paused_.signal();
     }
     static std::shared_ptr<Pause> create(NodeCreationInfo &nci) {

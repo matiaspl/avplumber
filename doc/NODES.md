@@ -453,6 +453,9 @@ Stop passing through frames/packets and resume on request (`pause`, `resume` com
 -   `team` (string, name of instance-shared object, default `"default"`) - team name that will be used for control
 -   `paused` (bool) - sets the team initially in paused state
 
+`node.object.set <node> pass_next true` lets the next frame through while paused: sent after a seek,
+it shows the frame sought.
+
 ### `force_fps`
 
 Duplicate and drop frames to achieve requested FPS
