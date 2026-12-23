@@ -62,7 +62,9 @@ std::shared_ptr<Node> createNodeATD_Explicit(NodeCreationInfo &nci) {
 	};
 	return r;
 }
-template<typename T> std::shared_ptr<Node> createNode(NodeCreationInfo &nci) {
+// The node list in another file links to these. Clang would inline them into the createNodeATD_*
+// functions and emit nothing to link to.
+template<typename T> __attribute__((noinline)) std::shared_ptr<Node> createNode(NodeCreationInfo &nci) {
     return std::static_pointer_cast<Node>(T::create(nci));
 }
 
