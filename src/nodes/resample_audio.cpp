@@ -247,6 +247,9 @@ public:
             }
             //logstream << "Resampler delay in->out: " << resampler_->delay() << " samp";
             drainResampler(false);
+        } else if (this->isPausedProcessing()) {
+            // A seek pauses the node, then wakes it to empty its input: the stream goes on after that.
+            return;
         } else {
             logstream << "no input samples, flushing";
             this->onEofConsumed();
