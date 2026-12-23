@@ -21,8 +21,10 @@ public:
     }
     virtual void onEofConsumed() override {
         T eof = createEofMarker<T>();
-        for (auto &edge: this->sink_edges_) {
-            edge->enqueue(eof);
+        for (size_t i = 0; i < this->sink_edges_.size(); i++) {
+            // An output that drops may have no reader at all: waiting for room would be for ever.
+            if (drop_[i]) this->sink_edges_[i]->try_enqueue(eof);
+            else this->sink_edges_[i]->enqueue(eof);
         }
     }
     virtual void process() {
