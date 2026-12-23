@@ -13,6 +13,7 @@
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreVideo/CoreVideo.h>
 #include <IOSurface/IOSurface.h>
+#include <poll.h>
 
 #include <atomic>
 #include <chrono>
@@ -214,7 +215,12 @@ public:
         connection_->flush();
         drainSocket();
         if (!connection_) return;
-        if (inbuf_.size() < sizeof(avp::ipc::SurfaceInfo)) return;
+        if (inbuf_.size() < sizeof(avp::ipc::SurfaceInfo)) {
+            // Nothing yet. Not for long: released surfaces go back to the producer from here too.
+            pollfd readable{connection_->fd(), POLLIN, 0};
+            poll(&readable, 1, 1);
+            return;
+        }
         avp::ipc::SurfaceInfo info{};
         std::memcpy(&info, inbuf_.data(), sizeof(info));
         if (!avp::ipc::isSurfaceInfo(inbuf_.data(), inbuf_.size())) {
