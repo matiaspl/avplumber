@@ -689,7 +689,8 @@ class MixerGraphBuilder:
             # thread of its own taking every frame from one queue to put it on the next.
             graph = None if first.alpha_layer else self._color_graph(first)
             tags = None if first.alpha_layer else self._frame_color(first, graph)
-            prepared = edge if tags is not None or first.alpha_layer else self._color_edge(first, edge, first.name, graph)
+            passed = tags is not None and not (self.metal and not first.packed_rgb)
+            prepared = edge if passed or first.alpha_layer else self._color_edge(first, edge, first.name, graph)
             outputs = [prepared]
             if len(sources) > 1:
                 outputs = [self._e(f"{s.name}_color_alias") for s in sources]
@@ -740,11 +741,14 @@ class MixerGraphBuilder:
 
     def _color_edge(self, source, edge, label, graph=None):
         if self.metal:
-            # The Metal compositor reads BGRA VideoToolbox frames: the source chain already
-            # converted them, and a CPU filter cannot sit on that edge.
-            return edge
+            # The Metal compositor converts what it draws, but draws VideoToolbox frames only. What
+            # VideoToolbox does not decode (interlaced pictures, MPEG-2) comes from the CPU and is
+            # uploaded here. Whoever runs the show can also give this node a graph that deinterlaces.
+            if source.packed_rgb:
+                return edge
+            graph = "null"
         graph = graph or self._color_graph(source)
-        if not source.packed_rgb and source.color_tagged and graph == source.color.setparams:
+        if not self.metal and not source.packed_rgb and source.color_tagged and graph == source.color.setparams:
             return edge
         output = self._e(f"{label}_color")
         self.avp.addNode(FilterVideo({
@@ -752,6 +756,7 @@ class MixerGraphBuilder:
             "graph": graph, "threads": self.backend.graph_threads,
             "hwaccel": self.hwaccel, "group": source.input_group,
             "defer_preliminary_init": True,
+            **({"software_graph": "format=nv12|p010le,hwupload"} if self.metal else {}),
         }))
         return output
 

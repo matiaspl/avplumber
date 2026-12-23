@@ -177,6 +177,9 @@ protected:
         bool isSourceReadyToInit() {
             return !in_args_.empty();
         }
+        bool inputIsHWFormat() const {
+            return ms_.inputIsHWFormat();
+        }
         AVFilterContext* context() {
             return ctx_;
         }
@@ -301,6 +304,7 @@ protected:
     const AVFilterContext* out_ctx_ = nullptr;
     TSEqualizer eq_;
     std::string graph_desc_;
+    std::string software_graph_desc_;   // used instead when the first input's frames are in CPU memory; empty: never
     std::string node_label_ = "<unnamed>";
     bool do_shift_ = true;
     bool defer_preliminary_init_ = false;
@@ -385,11 +389,15 @@ protected:
         sinks_.resize(this->sink_edges_.size());
         input_eof_.resize(this->source_edges_.size(), false);
     }
+    const std::string& graphDesc() const {
+        const bool software = !software_graph_desc_.empty() && !sources_.empty() && !sources_[0].inputIsHWFormat();
+        return software ? software_graph_desc_ : graph_desc_;
+    }
     int parseFilterGraph(AVFilterInOut **inputs, AVFilterInOut **outputs) {
         #ifdef AVFILTER_FLAG_HWDEVICE
         if (hwaccel_) {
             AVFilterGraphSegment *raw_segment = nullptr;
-            int ret = avfilter_graph_segment_parse(filter_graph_, graph_desc_.c_str(),
+            int ret = avfilter_graph_segment_parse(filter_graph_, graphDesc().c_str(),
                                                    0, &raw_segment);
             auto free_segment = [](AVFilterGraphSegment *segment) {
                 avfilter_graph_segment_free(&segment);
@@ -412,7 +420,7 @@ protected:
             return avfilter_graph_segment_apply(segment.get(), 0, inputs, outputs);
         }
         #endif
-        return avfilter_graph_parse2(filter_graph_, graph_desc_.c_str(), inputs, outputs);
+        return avfilter_graph_parse2(filter_graph_, graphDesc().c_str(), inputs, outputs);
     }
     bool maybeInitFilterGraph(bool frame_waiting = false) {
         if (filter_graph_ != nullptr) {
@@ -437,7 +445,7 @@ protected:
                       << " node=" << node_label_
                       << " init_ms=" << init_ms
                       << " frame_wait_ms=" << (frame_waiting ? init_ms : 0)
-                      << " graph=\"" << graph_desc_ << "\"";
+                      << " graph=\"" << graphDesc() << "\"";
         };
 
         filter_graph_ = avfilter_graph_alloc();
@@ -808,6 +816,7 @@ public:
         if (params.count("defer_preliminary_init")==1) {
             result->defer_preliminary_init_ = params["defer_preliminary_init"].get<bool>();
         }
+        result->software_graph_desc_ = params.value("software_graph", std::string());
         result->threads_ = params.value("threads", 0);
         // Assigning nb_threads directly skips the range check of FFmpeg's "threads" option.
         if (result->threads_ < 0) throw Error("filter node: threads must be 0 (FFmpeg's default) or positive");

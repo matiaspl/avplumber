@@ -422,6 +422,9 @@ Supports parameters working the same as in `extract_timestamps` node:
 
 -   `graph` (string) - [FFmpeg filter
     graph](https://ffmpeg.org/ffmpeg-filters.html#Filtergraph-description)
+-   `software_graph` (string, optional) - used instead of `graph` when the frames arrive in CPU
+    memory, for a decoder that falls back to software: `"graph": "null", "software_graph":
+    "format=nv12,hwupload"` hands on hardware frames either way
 -   `hwaccel` (string, name of instance-shared object) - optional
     (mandatory for some filters), name of hwaccel previously created
     with `hwaccel.init`
