@@ -888,6 +888,13 @@ public:
         if (hold_at_eof_) {
             flush_frames_.clear();
         }
+        // The pictures decoded before the seek go: the first past the target would end the wait for
+        // it and let the others through. Flush magic feeds its packet until its own picture comes
+        // and passes over them itself.
+        if (!flush_magic_ && dec_.isOpened()) {
+            avcodec_flush_buffers(dec_.raw());
+            decoder_at_eof_ = false;
+        }
         auto lock = std::lock_guard<decltype(discard_until_mutex_)>(discard_until_mutex_);
         waiting_for_frame_ = 1;
         discard_until_ = pts;
