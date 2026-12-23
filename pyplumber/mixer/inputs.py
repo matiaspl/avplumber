@@ -137,7 +137,8 @@ def build_input(avp, api, tag: str, url: str, *, group: str, fps: int, fps_den: 
     if has_audio:
         audio_edge = _decode_audio(avp, api, tag, edge("audio_packets"), group=group, restart=restart,
                                    audio_sample_rate=audio_sample_rate, sync_team=sync_team,
-                                   realtime_params=realtime_params, event_loop=event_loop, native_rate=native_rate)
+                                   realtime_params=realtime_params, event_loop=event_loop, native_rate=native_rate,
+                                   optional=True)
     avp.addNode(api.DecVideo({
         "name": f"decode_{tag}", "src": edge("video_packets"), "dst": edge("decoded"),
         # The GPU decodes: a libavcodec frame thread only reserves one more decode surface, 16 of them
@@ -186,11 +187,12 @@ def build_browser_audio(avp, api, tag: str, socket: str, *, group: str, event_lo
 
 
 def _decode_audio(avp, api, tag, packets, *, group, restart, audio_sample_rate, sync_team,
-                  realtime_params, event_loop, native_rate):
+                  realtime_params, event_loop, native_rate, optional=False):
+    """With ``optional``, a source that has no audio track plays its picture without this chain."""
     decoded, resampled = f"input_{tag}_audio_decoded", f"input_{tag}_audio_resampled"
     avp.addNode(api.DecAudio({
         "name": f"decode_audio_{tag}", "src": packets, "dst": decoded,
-        "group": group, **restart,
+        "group": group, **restart, **({"optional": True} if optional else {}),
     }))
     # audio_mixer's ingest() would convert rate, format and layout itself, so this node is
     # not needed for correctness. It is here for where the work runs: the mixer ingests
