@@ -64,6 +64,7 @@ function startAudioServer() {
   audioServer.listen(audioSocket, () => {
     if (process.env.AVP_SURFACE_DEBUG) console.log('audio listening', audioSocket);
   });
+  setInterval(sendSilence, SILENCE_AFTER_MS / 3).unref();
 }
 
 function stopAudioServer() {
@@ -73,6 +74,20 @@ function stopAudioServer() {
   audioClients.clear();
   try { audioServer?.close(); } catch { /* already closed */ }
   audioServer = null;
+}
+
+// The page's own silence (preload.js) needs an AudioWorklet, which only a secure page has: not a data:
+// URL, as an idle window shows, nor http from another host. The mixer takes a stream that stops for a
+// dead one and restarts the source, picture and all. So what the page does not send, this does.
+const SILENCE_AFTER_MS = 300;
+const BYTES_PER_MS = 48 * 2 * 4;
+let audioSentUntil = performance.now();
+
+function sendSilence() {
+  const now = performance.now();
+  if (now - audioSentUntil < SILENCE_AFTER_MS) return;
+  writeAudio(Buffer.alloc(Math.min(Math.round(now - audioSentUntil), 1000) * BYTES_PER_MS));
+  audioSentUntil = now;
 }
 
 let audioFrames = 0;
@@ -90,7 +105,11 @@ function publishAudio(frame) {
       audioLoggedAt = now;
     }
   }
-  const bytes = Buffer.from(pcm.buffer, pcm.byteOffset, pcm.byteLength);
+  audioSentUntil = performance.now();
+  writeAudio(Buffer.from(pcm.buffer, pcm.byteOffset, pcm.byteLength));
+}
+
+function writeAudio(bytes) {
   for (const client of audioClients) {
     if (client.pending + bytes.length > MAX_PENDING_BYTES) {
       client.dropped++;
