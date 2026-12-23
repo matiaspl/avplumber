@@ -2,8 +2,11 @@
 import os
 from types import SimpleNamespace
 
+import pytest
+
 from pyplumber.mixer.backend import mixer_backend
 from pyplumber.mixer.backends.metal import MetalMixerBackend
+from pyplumber.mixer.config import ConfigError
 
 
 def test_metal_backend_is_selectable():
@@ -130,3 +133,57 @@ def test_metal_browser_inputs_use_the_iosurface_source():
     assert source["zero_copy"] is True and source["socket"] == "/tmp/m/page.sock"
     assert calls[1][1]["src"] == "input_0_surface" and calls[1][1]["dst"] == "input_0_frames"
     assert calls[2][1]["src"] == "input_0_frames" and calls[2][1]["dst"] == "input_0_held"
+
+
+def _metal_bus(monkeypatch, rendition, backend=None):
+    """Builds one source bus and returns its nodes by name."""
+    from pyplumber.mixer import application, aux
+    from pyplumber.mixer.config import MixerConfig, Scene, Source, parse_aux_buses
+    cfg = MixerConfig(1920, 1080, 30, (Source("a", "video", "a.mp4"),), (Scene("one", ()),))
+    (bus,) = parse_aux_buses([{"id": "view", "mode": "external", "renditions": [{"id": "r", **rendition}],
+                               "layout": {"cells": [{"role": "source", "source": 0, "x": 0, "y": 0, "w": 960, "h": 540}]},
+                               "layouts": []}], cfg)
+    built = []
+
+    class Api:
+        def __getattr__(self, kind):
+            return lambda params: (kind, params)
+
+    avp = SimpleNamespace(addNode=lambda node, **_: built.append(node),
+                          edges=SimpleNamespace(planCapacity=lambda *_: None))
+    mixer = SimpleNamespace(name="mixer", latency_ms=80, backend=backend or MetalMixerBackend(),
+                            add_aux_destination=lambda *_: None,
+                            canvas_compositor=lambda params, api: api.MetalCompositor(params))
+    monkeypatch.setattr(application, "add_nodes", lambda avp, api, specs, **_: built.extend(specs))
+    result = aux.AuxBus(avp, Api(), mixer, cfg, bus)
+    result.build(SimpleNamespace(audio_router_node=""))
+    return result, {params["name"]: (kind, params) for kind, params in built}
+
+
+UDP_HEVC = {"codec": "hevc_videotoolbox", "target": "udp://127.0.0.1:5600"}
+
+
+def test_a_metal_bus_goes_out_as_hevc_over_udp(monkeypatch):
+    bus, nodes = _metal_bus(monkeypatch, UDP_HEVC)
+    assert bus.listener is None
+    # The BGRA canvas reaches the encoder without a conversion.
+    assert nodes["aux_view_fps"][1]["src"] == "aux_view_out"
+    assert nodes["aux_view_format"][1]["real_pixel_format"] == "bgra"
+    assert nodes["aux_view_encoder"][1]["codec"] == "hevc_videotoolbox"
+    kind, output = nodes["aux_view_output"]
+    assert (kind, output["url"], output["auto_restart"]) == ("BroadcastMpegtsOutput", "udp://127.0.0.1:5600", "off")
+
+
+def test_only_the_metal_backend_builds_a_udp_bus(monkeypatch):
+    with pytest.raises(ConfigError, match="metal backend"):
+        _metal_bus(monkeypatch, UDP_HEVC, backend=SimpleNamespace(name="cuda"))
+    with pytest.raises(ConfigError, match="metal backend"):
+        _metal_bus(monkeypatch, {"port": 5010})
+
+
+@pytest.mark.parametrize("rendition", [
+    {"codec": "hevc_videotoolbox", "port": 5010}, {"codec": "h264_nvenc", "target": "udp://127.0.0.1:5600"},
+    {"codec": "hevc_videotoolbox", "target": "/tmp/bus.ts"}])
+def test_other_bus_targets_are_refused(monkeypatch, rendition):
+    with pytest.raises(ConfigError, match="aux rendition must be"):
+        _metal_bus(monkeypatch, rendition)

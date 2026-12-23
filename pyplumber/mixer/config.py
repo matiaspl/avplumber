@@ -1638,16 +1638,20 @@ def parse_aux_buses(values, cfg):
         fps = aux_fps(cfg.fps, timing["full_rate"])
         renditions = obj.get("renditions", [])
         if len(renditions) != 1:
-            raise ConfigError("aux requires one SDR rendition: H.264 or HEVC to Janus, or v210 to MXL")
+            raise ConfigError("aux requires one SDR rendition: H.264 or HEVC to Janus, v210 to MXL, "
+                              "or on the metal backend HEVC to a udp:// target")
         # A monitor needs no more than one reference frame (no B-frames): dpb_size 1 unless set.
         r = _parse_rendition({"codec": "h264_nvenc", "color": "sdr", "dpb_size": 1, **renditions[0]},
                              f"aux {bid}", cfg.canvas_w, cfg.canvas_h, fps)
         expected = (*thumbnail.size_of(layouts[0]), thumbnail.FPS) if thumbnails else (cfg.canvas_w, cfg.canvas_h, fps)
         if thumbnails and (r.codec != "h264_nvenc" or r.profile not in thumbnail.PROFILES or getattr(r, "audio_port", 0)):
             raise ConfigError(f"thumbnail banks require silent H.264 video, profile one of {thumbnail.PROFILES}")
-        if (r.target not in ("janus", "mxl") or r.codec not in ("h264_nvenc", "hevc_nvenc", "v210") or r.color != "sdr" or
-                (r.width, r.height, r.fps) != expected):
-            raise ConfigError("aux rendition must be SDR H.264 or HEVC to Janus, or v210 to MXL, at canvas size and the aux frame rate")
+        # The metal backend has no Janus output: its buses go out as HEVC in MPEG-TS over UDP.
+        udp = r.codec == "hevc_videotoolbox" and r.target.startswith("udp://")
+        nvidia = r.target in ("janus", "mxl") and r.codec in ("h264_nvenc", "hevc_nvenc", "v210")
+        if not (udp or nvidia) or r.color != "sdr" or (r.width, r.height, r.fps) != expected:
+            raise ConfigError("aux rendition must be SDR H.264 or HEVC to Janus, v210 to MXL, or hevc_videotoolbox to "
+                              "a udp:// target, at canvas size and the aux frame rate")
         if not r.port and r.target == "janus":
             raise ConfigError("aux needs a distinct explicit Janus RTP/RTCP port pair")
         if not isinstance(obj.get("label", ""), str):
@@ -1768,7 +1772,7 @@ def decode_load(sources, probe=None) -> Dict[str, Any]:
 def encode_by_codec(renditions, working_format: str) -> List[Dict[str, Any]]:
     """The NVENC sessions a show's encoded outputs (*renditions*) open and the frames they encode per
     second, by codec, most sessions first. Codecs are named like decode_load's ("h264", "hevc")."""
-    return _by_codec((((r.codec or default_codec(working_format)).removesuffix("_nvenc"), r.fps)
+    return _by_codec((((r.codec or default_codec(working_format)).removesuffix("_nvenc").removesuffix("_videotoolbox"), r.fps)
                       for r in renditions if r.codec != "v210"), "sessions")
 
 

@@ -47,6 +47,11 @@ class MetalCompositor : public NodeMultiInput<av::VideoFrame>,
     bool pending_revision_set_ = false;
     bool pending_warm_reset_ = false;
     std::string metadata_key_;
+    // `silent_input_ms`, 0 for off, as in mixer_compositor: an active input read for this long
+    // without a frame, of which the playout has no picture, is silent (Playout::markSilent), so a
+    // dead source does not hold back the others. Its next frame shows at that frame's own tick.
+    int64_t silent_input_ns_ = 0;
+    std::vector<int64_t> heard_ns_;   // when each input last gave a frame or became active (process thread)
     int width_ = 0;
     int height_ = 0;
     av::Rational frame_rate_{0, 1};
@@ -55,13 +60,28 @@ class MetalCompositor : public NodeMultiInput<av::VideoFrame>,
     bool sent_eof_ = false;
 
     void setActive(const avp::mixer::SourceMask &mask) {
+        avp::mixer::SourceMask was_active;
         {
             std::lock_guard<std::mutex> lock(layers_mutex_);
-            active_inputs_ = mask;
+            was_active = std::exchange(active_inputs_, mask);
         }
+        const int64_t now = avp::mixer::monotonicNs();
         for (size_t i = 0; i < source_edges_.size(); ++i) {
+            if (!heard_ns_.empty() && mask.test(i) && !was_active.test(i)) heard_ns_[i] = now;
             playout_->setActive(i, mask.test(i));
             if (i < subscriptions_.size() && subscriptions_[i]) subscriptions_[i]->enable(mask.test(i));
+        }
+    }
+
+    void markSilentInputs(int64_t now) {
+        if (silent_input_ns_ <= 0) return;
+        for (size_t i = 0; i < source_edges_.size(); ++i) {
+            if (!active_inputs_.test(i) || playout_->silent(i) || playout_->released(i) ||
+                playout_->hasPicture(i) || now - heard_ns_[i] < silent_input_ns_)
+                continue;
+            playout_->markSilent(i);
+            logstream << "metal_compositor: input " << i << " gave no frame for "
+                      << (now - heard_ns_[i]) / 1000000 << " ms: no tick waits for it until it does";
         }
     }
 
@@ -186,6 +206,7 @@ public:
     virtual void process() override {
         applyPendingControls();
         const int64_t now = avp::mixer::monotonicNs();
+        if (heard_ns_.empty()) heard_ns_.assign(source_edges_.size(), now);   // listening starts here
         for (size_t i = 0; i < source_edges_.size(); ++i) {
             for (int n = 0; n < 8; ++n) {
                 av::VideoFrame *frame = source_edges_[i]->peek();
@@ -199,10 +220,12 @@ public:
                     const int64_t timestamp = frame->pts().timestamp({1, 1000000000});
                     av::VideoFrame moved = std::move(*frame);
                     playout_->push(i, std::move(moved), timestamp);
+                    heard_ns_[i] = now;
                 }
                 source_edges_[i]->pop();
             }
         }
+        markSilentInputs(now);
         if (playout_->finished()) {
             if (!sent_eof_) {
                 sent_eof_ = true;
@@ -302,6 +325,14 @@ public:
         }
         if (params.contains("active_inputs"))
             node->active_inputs_ = avp::mixer::parseSourceMask(params["active_inputs"]);
+        if (params.contains("silent_input_ms")) {
+            if (!params.at("silent_input_ms").is_number() || params.at("silent_input_ms").get<double>() < 0)
+                throw Error("metal_compositor: silent_input_ms must be a number of milliseconds, 0 for off");
+            node->silent_input_ns_ = int64_t(params.at("silent_input_ms").get<double>() * 1e6);
+        } else if (params.contains("mixer") || params.value("aux_mode", false)) {
+            // A scene slot and an AUX bus go on without a source that gives nothing.
+            node->silent_input_ns_ = std::max<int64_t>(250000000, 2 * node->playout_->latencyNs());
+        }
         node->setActive(node->active_inputs_);
         if (params.contains("pgm_delay_frames") && !node->source_edges_.empty())
             node->playout_->setInputOffset(node->source_edges_.size() - 1,

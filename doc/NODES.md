@@ -1890,7 +1890,8 @@ Parameters, in addition:
     later). `status` counts these occasions as `playout.outlived_ends`.
 -   `silent_input_ms` (float, default for a scene slot the longer of 250 and two `latency_ms`,
     else `0`: off) - an input without a picture that gives no frame for this long is not waited
-    for by a tick or a scene load, until it gives a frame
+    for by a tick or a scene load, until it gives a frame.
+    `metal_compositor` takes it too, with the same default there for an AUX bus
 -   `gpu_handoff` (bool, default `true`) - hand each frame on once its draw is queued, without
     waiting for the GPU: the next tick waits for the draw before it (normally long finished) and
     the source frames a draw reads stay held until then. Consumers order on the frame's CUDA

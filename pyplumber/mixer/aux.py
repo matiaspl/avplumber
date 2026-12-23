@@ -124,6 +124,10 @@ class AuxBus:
                               f"latency_ms ({self.main_latency_ms():g}) by a program frame ({floor:.1f} ms) at least, "
                               f"for the program frame to reach the bus in time")
         r = self.rendition
+        metal = getattr(getattr(self.mixer, "backend", None), "name", "") == "metal"
+        if metal != (r.codec == "hevc_videotoolbox"):
+            raise ConfigError(f"aux {self.bus.id}: the metal backend sends a bus as hevc_videotoolbox to a udp:// "
+                              "target, and no other backend does")
         monitor_dir = getattr(options, "dmabuf_monitor_dir", "")
         self.local = bool(monitor_dir and getattr(options, "local_aux_previews", False) and r.target == "janus")
         # A local-only atlas has exactly one consumer. A bus feeding an encoder must keep drawing.
@@ -133,7 +137,8 @@ class AuxBus:
         # (NV12; P210 for v210 to MXL) can go straight to the encoder chain without a
         # setparams-only thread and queue.
         storage = "p210le" if self.rendition.codec == "v210" else "nv12"
-        needs_conversion = self.cfg.out_color.transfer != "sdr" or self.cfg.working_format != storage
+        # On metal the encoder takes the compositor's BGRA canvas as it is.
+        needs_conversion = not metal and (self.cfg.out_color.transfer != "sdr" or self.cfg.working_format != storage)
         converted = f"{self.prefix}_sdr" if needs_conversion else self.output_edge
         # Inputs hold 3: the compositor takes frames between ticks and Playout picks each tick by
         # time, so the depth absorbs bunched sources without adding latency.
@@ -172,11 +177,12 @@ class AuxBus:
             converted = tap_monitor(self.avp, self.api, self.mixer.backend, monitor_dir,
                                     "aux_" + self.bus.id, converted, Color.parse("sdr"),
                                     storage, self.group, self.hwaccel, through=not self.local, peer_demand=peer_demand)
-        if r.target == "mxl":
+        if r.target != "janus":
             from .application import _build_record_output
-            _build_record_output(self.avp, self.api, converted, r, codec=r.codec, enc_format=storage, color={},
+            _build_record_output(self.avp, self.api, converted, r, codec=r.codec,
+                                 enc_format="bgra" if metal else storage, color={}, metal=metal,
                                  prefix=self.prefix, group=self.group, failure_mode="off")
-        self.listener = None if self.local or r.target == "mxl" else build_janus_output(
+        self.listener = None if self.local or r.target != "janus" else build_janus_output(
             self.avp, self.api, converted,
             JanusVideoConfig(host=options.janus_host, video_port=r.port,
                              bitrate_kbps=r.bitrate_kbps, ssrc=options.janus_video_ssrc + r.port,
@@ -209,7 +215,7 @@ class AuxBus:
 
     def start(self):
         self.avp.group(self.group).startNodes()
-        if self.listener:   # an MXL output has none
+        if self.listener:   # only a Janus output has one
             self.listener.start()
 
     def stop(self):
