@@ -205,3 +205,37 @@ def test_a_metal_alpha_source_is_converted_and_uploaded_with_its_alpha():
     source.alpha_spec.still = True
     with pytest.raises(NotImplementedError, match="s04"):
         alpha.add_metal_upload(avp, api, 4, source, "paced", group="input_4", fps="30/1", graph="format=bgra")
+
+
+def test_a_metal_browser_page_is_changed_over_its_control_socket():
+    import json
+    import socket
+    import tempfile
+    import threading
+
+    from pyplumber.mixer import dmabuf_inputs
+
+    asked = []
+
+    def window(server):
+        for answer in ({"ok": True, "url": "https://a.test"}, {"ok": False, "error": "ERR_NAME_NOT_RESOLVED"}):
+            client, _ = server.accept()
+            with client, client.makefile("rw") as stream:
+                asked.append(json.loads(stream.readline()))
+                stream.write(json.dumps(answer) + "\n")
+                stream.flush()
+
+    # Not tmp_path: a Unix socket's path has room for about 100 characters.
+    with tempfile.TemporaryDirectory(dir="/tmp") as sockets, socket.socket(socket.AF_UNIX) as server:
+        server.bind(dmabuf_inputs.iosurface_control_socket(sockets, "s04"))
+        server.listen()
+        thread = threading.Thread(target=window, args=(server,), daemon=True)
+        thread.start()
+        request = {"op": "navigate", "url": "https://a.test"}
+        assert dmabuf_inputs.iosurface_request(sockets, "s04", request, timeout=5)["url"] == "https://a.test"
+        with pytest.raises(RuntimeError, match="s04: ERR_NAME_NOT_RESOLVED"):
+            dmabuf_inputs.iosurface_request(sockets, "s04", {"op": "reload"}, timeout=5)
+        thread.join(5)
+        assert asked == [request, {"op": "reload"}]
+        with pytest.raises(TimeoutError, match="s05"):
+            dmabuf_inputs.iosurface_request(sockets, "s05", {"op": "reload"}, timeout=0.2)

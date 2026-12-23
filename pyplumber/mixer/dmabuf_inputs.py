@@ -12,6 +12,7 @@ import json
 import logging
 import os
 from pathlib import Path
+import socket
 import subprocess
 import time
 import urllib.error
@@ -181,6 +182,7 @@ def open_iosurface_windows(windows, options) -> list:
     ``iosurface_source`` socket ``<dmabuf_socket_dir>/<id>.sock`` (retrying until the graph has
     created it). A source with audio also gets ``AVP_SURFACE_AUDIO_SOCKET``: the process listens
     on ``<id>-audio.sock`` and publishes the page's PCM for ``build_browser_audio``.
+    ``iosurface_request`` changes a page through ``<id>-control.sock``.
     Returns the processes; ``stop_iosurface_windows`` ends them.
     """
     log = logging.getLogger(__name__)
@@ -195,6 +197,8 @@ def open_iosurface_windows(windows, options) -> list:
     for window in windows:
         env = {**os.environ,
                "AVP_SURFACE_SOCKET": f"{options.dmabuf_socket_dir}/{window['id']}.sock",
+               "AVP_SURFACE_CONTROL_SOCKET": iosurface_control_socket(options.dmabuf_socket_dir, window["id"]),
+               "AVP_SURFACE_PARENT_PID": str(os.getpid()),
                "AVP_SURFACE_URL": window["url"],
                "AVP_SURFACE_WIDTH": str(window["width"]),
                "AVP_SURFACE_HEIGHT": str(window["height"]),
@@ -209,6 +213,32 @@ def open_iosurface_windows(windows, options) -> list:
             [binary, "."], cwd=root / "demos/iosurface-browser", env=env,
             stdout=output, stderr=subprocess.STDOUT))
     return processes
+
+
+def iosurface_control_socket(socket_dir: str, window_id: str) -> str:
+    return f"{socket_dir}/{window_id}-control.sock"
+
+
+def iosurface_request(socket_dir: str, window_id: str, request: dict, timeout: float = 60) -> dict:
+    """Send *request* to a capture of open_iosurface_windows (the operations are in its main.js) and
+    return the answer. A window that has not opened its socket yet is waited for, within *timeout*."""
+    path, deadline = iosurface_control_socket(socket_dir, window_id), time.monotonic() + timeout
+    while True:
+        with socket.socket(socket.AF_UNIX) as client:
+            client.settimeout(max(0.1, deadline - time.monotonic()))
+            try:
+                client.connect(path)
+            except (FileNotFoundError, ConnectionRefusedError):
+                if time.monotonic() > deadline:
+                    raise TimeoutError(f"browser window {window_id} is not running") from None
+                time.sleep(0.1)
+                continue
+            client.sendall(json.dumps(request).encode() + b"\n")
+            with client.makefile() as answers:
+                answer = json.loads(answers.readline() or '{"error": "the window closed"}')
+        if not answer.get("ok"):
+            raise RuntimeError(f"browser window {window_id}: {answer.get('error')}")
+        return answer
 
 
 def stop_iosurface_windows(processes) -> None:

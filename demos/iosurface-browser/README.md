@@ -17,7 +17,8 @@ BGRA bytes once into an IOSurface. A static page paints once; the mixer's `repea
 carries it. `AVP_SURFACE_OPAQUE=1` drops the page's alpha for an opaque capture.
 
 A mixer config with a browser source starts one of these per page itself (headless, on the page's
-`iosurface_source` socket); `AVP_ELECTRON` overrides the Electron binary and
+`iosurface_source` socket), and changes its page over `AVP_SURFACE_CONTROL_SOCKET` with one JSON
+object a line, such as `{"op": "navigate", "url": "https://example.com"}`; `AVP_ELECTRON` overrides the Electron binary and
 `AVP_MIXER_BROWSER_LOG=<prefix>` writes each capture's output to `<prefix>-<id>.log`.
 
 `publisher.js` pushes a synthetic pattern and runs under plain Node, so the addon can be checked

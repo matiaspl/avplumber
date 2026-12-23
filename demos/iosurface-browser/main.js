@@ -14,7 +14,9 @@ const addon = require('./build/Release/iosurface_browser.node');
 
 const socket = process.env.AVP_SURFACE_SOCKET;
 const audioSocket = process.env.AVP_SURFACE_AUDIO_SOCKET || '';
-const url = process.env.AVP_SURFACE_URL || 'about:blank';
+const controlSocket = process.env.AVP_SURFACE_CONTROL_SOCKET || '';
+const parentPid = Number(process.env.AVP_SURFACE_PARENT_PID || 0);
+let url = process.env.AVP_SURFACE_URL || 'about:blank';
 const fps = Math.max(1, Number(process.env.AVP_SURFACE_FPS || 30));
 const width = Math.max(16, Number(process.env.AVP_SURFACE_WIDTH || 640));
 const height = Math.max(16, Number(process.env.AVP_SURFACE_HEIGHT || 360));
@@ -108,6 +110,51 @@ ipcMain.on('iosurface-audio-debug', (_event, message) => {
   if (process.env.AVP_SURFACE_DEBUG) console.log('renderer:', message);
 });
 
+// The page is changed over a socket of its own: one JSON object a line, answered in order with
+// {"ok": true} or {"ok": false, "error": "..."}. {"op": "navigate", "url": "..."} answers once the
+// page has loaded, {"op": "reload"} likewise, and {"op": "status"} at once with the page's "url".
+let controlServer = null;
+
+function startControlServer(win) {
+  if (!controlSocket) return;
+  fs.mkdirSync(path.dirname(controlSocket), { recursive: true });
+  fs.rmSync(controlSocket, { force: true });
+  const run = async (line) => {
+    const request = JSON.parse(line);
+    if (request.op === 'status') return { url };
+    if (request.op === 'navigate') url = String(request.url);
+    else if (request.op !== 'reload') throw new Error(`unknown op: ${request.op}`);
+    await loadPage(win);
+    return {};
+  };
+  let last = Promise.resolve();
+  controlServer = net.createServer((connection) => {
+    let buffered = '';
+    connection.setEncoding('utf8');
+    connection.on('error', () => connection.destroy());
+    connection.on('data', (chunk) => {
+      const lines = (buffered + chunk).split('\n');
+      buffered = lines.pop();
+      for (const line of lines) {
+        last = last.then(() => run(line)).then(
+          (result) => ({ ok: true, ...result }),
+          (error) => ({ ok: false, error: error.message }),
+        ).then((answer) => { if (connection.writable) connection.write(`${JSON.stringify(answer)}\n`); });
+      }
+    });
+  });
+  controlServer.on('error', (error) => console.error('control server error:', error.message));
+  controlServer.listen(controlSocket);
+}
+
+// The mixer ends this process when it stops. When the mixer itself was killed, nothing does.
+function quitWithParent() {
+  if (!parentPid) return;
+  setInterval(() => {
+    try { process.kill(parentPid, 0); } catch (error) { if (error.code === 'ESRCH') app.quit(); }
+  }, 1000);
+}
+
 // The mixer spawns this process with the graph; its iosurface_source may not be listening yet.
 async function connectPublisher() {
   for (;;) {
@@ -119,6 +166,19 @@ async function connectPublisher() {
   }
 }
 
+let lastPaint = 0;
+
+async function loadPage(win) {
+  try {
+    await win.loadURL(url);
+  } catch (error) {
+    if (error.code !== 'ERR_ABORTED') throw error;   // the page went on to another by itself
+  } finally {
+    lastPaint = 0;   // the loaded page's first paint must not be throttled behind the previous one
+    win.webContents.invalidate();
+  }
+}
+
 app.whenReady().then(async () => {
   if (!socket) {
     console.error('AVP_SURFACE_SOCKET is required');
@@ -126,6 +186,7 @@ app.whenReady().then(async () => {
     return;
   }
   if (process.platform === 'darwin' && app.dock) app.dock.hide();   // a capture daemon, not an app
+  quitWithParent();
   startAudioServer();
   const publisher = await connectPublisher();
   const win = new BrowserWindow({
@@ -144,7 +205,6 @@ app.whenReady().then(async () => {
     },
   });
   if (typeof win.webContents.setFrameRate === 'function') win.webContents.setFrameRate(fps);
-  let lastPaint = 0;
   win.webContents.on('paint', (_event, _dirty, image) => {
     if (!image || image.getSize().width <= 0) return;   // the initial empty-paint event
     const now = performance.now();
@@ -154,16 +214,20 @@ app.whenReady().then(async () => {
     if (process.env.AVP_SURFACE_DEBUG) console.log('paint', w, h);
     addon.push(publisher, image.toBitmap(), w, h, Number(process.hrtime.bigint() - started));
   });
+  win.webContents.on('render-process-gone', (_event, details) => {
+    console.error('page crashed:', details.reason);
+    setTimeout(() => loadPage(win).catch((error) => console.error('loadURL failed:', error)), 1000);
+  });
   try {
-    await win.loadURL(url);
+    await loadPage(win);
   } catch (error) {
     console.error('loadURL failed:', error);
   }
   if (process.env.AVP_SURFACE_DEBUG) console.log('loaded', url);
-  lastPaint = 0;   // the loaded page's first paint must not be throttled behind the blank one
-  win.webContents.invalidate();
+  startControlServer(win);
   app.on('before-quit', () => {
     stopAudioServer();
+    controlServer?.close();
     addon.close(publisher);
   });
 });
