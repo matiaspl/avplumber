@@ -187,3 +187,21 @@ def test_only_the_metal_backend_builds_a_udp_bus(monkeypatch):
 def test_other_bus_targets_are_refused(monkeypatch, rendition):
     with pytest.raises(ConfigError, match="aux rendition must be"):
         _metal_bus(monkeypatch, rendition)
+
+
+def test_a_metal_alpha_source_is_converted_and_uploaded_with_its_alpha():
+    from pyplumber.mixer import alpha
+
+    built = []
+    avp = SimpleNamespace(addNode=built.append)
+    api = SimpleNamespace(FilterVideo=lambda p: ("FilterVideo", p), MetalUpload=lambda p: ("MetalUpload", p))
+    source = SimpleNamespace(id="s04", alpha_spec=SimpleNamespace(still=False))
+    out = alpha.add_metal_upload(avp, api, 4, source, "paced", group="input_4", fps="30/1", graph="format=bgra")
+    (convert, c), (upload, u) = built
+    assert (convert, c["src"], c["graph"]) == ("FilterVideo", "paced", "format=bgra")
+    assert (upload, u["src"], u["dst"], u["name"]) == ("MetalUpload", c["dst"], out, alpha.upload_node(4))
+    assert {c["group"], u["group"]} == {"input_4"}
+
+    source.alpha_spec.still = True
+    with pytest.raises(NotImplementedError, match="s04"):
+        alpha.add_metal_upload(avp, api, 4, source, "paced", group="input_4", fps="30/1", graph="format=bgra")

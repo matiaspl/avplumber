@@ -2,6 +2,7 @@
 
 #include "MetalContext.hpp"
 #include "vt_frame.hpp"
+#include "../frame_alpha_mode.hpp"
 #include "../instance_shared.hpp"
 
 #import <CoreVideo/CoreVideo.h>
@@ -35,11 +36,18 @@ vertex VertexOut v_main(const device float4 *vertices [[buffer(0)]], uint vid [[
     return out;
 }
 
+// The blend stages take straight alpha. A premultiplied layer (a browser page) is divided back after
+// sampling, so that filtering still weighs its texels by their coverage.
+static float4 straight(float4 c, float premultiplied) {
+    return premultiplied > 0.5 && c.a > 0.0 ? float4(min(c.rgb / c.a, 1.0), c.a) : c;
+}
+
 fragment float4 f_main(VertexOut in [[stage_in]],
                        texture2d<float> tex [[texture(0)]],
-                       constant float &opacity [[buffer(0)]]) {
+                       constant float &opacity [[buffer(0)]],
+                       constant float &premultiplied [[buffer(2)]]) {
     constexpr sampler s(filter::linear, address::clamp_to_edge);
-    float4 c = tex.sample(s, in.uv);
+    float4 c = straight(tex.sample(s, in.uv), premultiplied);
     return float4(c.rgb, c.a * opacity);
 }
 
@@ -58,9 +66,10 @@ struct KeyParams {
 fragment float4 f_key(VertexOut in [[stage_in]],
                       texture2d<float> tex [[texture(0)]],
                       constant float &opacity [[buffer(0)]],
-                      constant KeyParams &key [[buffer(1)]]) {
+                      constant KeyParams &key [[buffer(1)]],
+                      constant float &premultiplied [[buffer(2)]]) {
     constexpr sampler s(filter::linear, address::clamp_to_edge);
-    float4 c = tex.sample(s, in.uv);
+    float4 c = straight(tex.sample(s, in.uv), premultiplied);
     float alpha = c.a;
     if (key.mode == 1) {
         const float d = distance(c.rgb, key.color.rgb);
@@ -199,6 +208,14 @@ AVPixelFormat frameSwFormat(const av::VideoFrame &frame) {
     if (frame.raw() == nullptr || frame.raw()->hw_frames_ctx == nullptr) return AV_PIX_FMT_NONE;
     const auto *context = reinterpret_cast<const AVHWFramesContext *>(frame.raw()->hw_frames_ctx->data);
     return context->sw_format;
+}
+
+bool isPremultiplied(const av::VideoFrame &frame) {
+#if AVP_HAVE_FRAME_ALPHA_MODE
+    return frame.raw() != nullptr && frame.raw()->alpha_mode == AVALPHA_MODE_PREMULTIPLIED;
+#else
+    return false;
+#endif
 }
 
 // The luma/chroma matrix, range and transfer for the source's storage and tags.
@@ -396,6 +413,9 @@ void MetalRectDraw::draw(const std::vector<avp::mixer::DrawOp> &ops, const av::V
             [encoder setRenderPipelineState:keyed ? impl_->key_blend
                                                   : (blended ? impl_->blend : impl_->blit)];
             [encoder setFragmentTexture:CVMetalTextureGetTexture(source_texture) atIndex:0];
+            // Drawn without blending, a premultiplied picture is already the picture over black.
+            const float premultiplied = (keyed || blended) && isPremultiplied(*op.src) ? 1.f : 0.f;
+            [encoder setFragmentBytes:&premultiplied length:sizeof(premultiplied) atIndex:2];
             if (keyed) {
                 KeyParams params;
                 for (int i = 0; i < 3; ++i) params.color[i] = op.layer.key.color[i];

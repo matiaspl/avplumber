@@ -242,6 +242,19 @@ def add_upload(avp, api, index: int, source, cfg, edge: str, *, group: str, hwac
     return out
 
 
+def add_metal_upload(avp, api, index: int, source, edge: str, *, group: str, fps: str, graph: str) -> str:
+    """add_upload for the Metal backend: *graph* converts alpha *source*'s paced CPU frames on *edge*
+    to BGRA with their alpha as it is, and an upload makes the VideoToolbox frames the compositor
+    draws. Return their edge."""
+    if source.alpha_spec.still:
+        raise NotImplementedError(f"metal: alpha still {source.id!r} is not implemented yet")
+    converted, out = f"input_{index}_bgra_host", f"input_{index}_bgra"
+    restart = {"group": group, "auto_restart": "group"}
+    avp.addNode(api.FilterVideo({"name": f"alpha_convert_{index}", "src": edge, "dst": converted, "graph": graph, **restart}))
+    avp.addNode(api.MetalUpload({"name": upload_node(index), "src": converted, "dst": out, "fps": fps, **restart}))
+    return out
+
+
 class AlphaInputs:
     """The show's alpha inputs with an upload node, for ``mixer.alpha_status`` and ``mixer.alpha``."""
 

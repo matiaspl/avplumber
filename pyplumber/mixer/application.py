@@ -1476,6 +1476,7 @@ def _build_from_config(options: MixerOptions, cfg: "mixer_config.MixerConfig", a
     demux = cfg.input_routing == "demux"
     audio_edges: list[tuple[str, str]] = []  # (source.id, audio edge), only sources with has_audio
     restarting_inputs: list[str] = []
+    metal = getattr(options, "backend", "cuda") == "metal"
     for index, source in enumerate(cfg.sources):
         if source.kind == "scene":   # a flattened scene: the mixer renders it on its flatten slot (below)
             continue
@@ -1489,7 +1490,6 @@ def _build_from_config(options: MixerOptions, cfg: "mixer_config.MixerConfig", a
                                      "hwaccel": HWACCEL, "dst": edge, "group": group}))
         elif source.kind == "browser":
             socket_path = f"{options.dmabuf_socket_dir}/{source.id}.sock"
-            metal = getattr(options, "backend", "cuda") == "metal"
             if metal:
                 nodes, edge = iosurface_browser_input_nodes(
                     api, prefix=f"input_{index}", socket=socket_path, fps=cfg.fps,
@@ -1545,7 +1545,12 @@ def _build_from_config(options: MixerOptions, cfg: "mixer_config.MixerConfig", a
                 still = source.alpha and source.alpha_params.still
                 key_fill = alpha_inputs.is_key_fill(source)
                 # The pixel format that sends an alpha source to the fallback chain, None on the native one.
+                # Metal has the fallback chain only: swscale to BGRA, then an upload.
                 unread = alpha_inputs.fallback_layout(source) if source.alpha and not key_fill else None
+                if metal and source.alpha:
+                    if key_fill:
+                        raise NotImplementedError(f"metal: key and fill source {source.id!r} is not implemented yet")
+                    unread = unread or ""
                 alpha_decoder = alpha_inputs.decoder_params(source, cfg, native=unread is None) if source.cpu_decoded else {}
                 # Playback teams skip stills and key/fill; pair_team covers a key and fill pair's two chains.
                 sync_team, pause_team = chain_teams(
@@ -1584,8 +1589,7 @@ def _build_from_config(options: MixerOptions, cfg: "mixer_config.MixerConfig", a
                     if ndi or network else {})
                 edge, audio_edge = build_input(
                     avp, api, str(index), source.location, continuous_loop=True,
-                    **({"decoder_pixel_format": "?videotoolbox"}
-                       if getattr(options, "backend", "cuda") == "metal" else {}),
+                    **({"decoder_pixel_format": "?videotoolbox"} if metal else {}),
                     # NVDEC drops alpha: an alpha source decodes in software, in its codec's own
                     # format (argb, yuva444p12...), and its frames go to the GPU as they are after its
                     # chain. NDI's packed 4:2:2 (UYVY) is no codec NVDEC has: its frames go the same way.
@@ -1623,11 +1627,16 @@ def _build_from_config(options: MixerOptions, cfg: "mixer_config.MixerConfig", a
                     # the conversion cannot read keeps the chain it had before: ALPHA_UPLOAD.
                     if unread is not None:
                         alpha_fallbacks[source.id] = unread
+                    if unread is not None and not metal:
                         log.warning("alpha input %s: pixel format %s has no GPU conversion; it is converted on the CPU (%s)",
                                     source.id, unread or "unknown (not probed)", ALPHA_UPLOAD)
-                    edge = alpha_inputs.add_upload(avp, api, index, source, cfg, edge, group=group, hwaccel=HWACCEL,
-                                                   fps=mixer_config.rate_text(cfg.fps),
-                                                   fallback_graph=None if unread is None else ALPHA_UPLOAD)
+                    upload = dict(group=group, fps=mixer_config.rate_text(cfg.fps))
+                    if metal:
+                        edge = alpha_inputs.add_metal_upload(avp, api, index, source, edge, **upload,
+                                                             graph=mixer_backend("metal").wipe_upload(source.color))
+                    else:
+                        edge = alpha_inputs.add_upload(avp, api, index, source, cfg, edge, hwaccel=HWACCEL, **upload,
+                                                       fallback_graph=None if unread is None else ALPHA_UPLOAD)
                     alpha_nodes[source.id] = alpha_inputs.upload_node(index)
                     if alpha_decoder and not still:
                         alpha_threads[source.id] = alpha_decoder["options"]["threads"]
