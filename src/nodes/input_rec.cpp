@@ -73,6 +73,11 @@ protected:
     StreamTarget stop_ts_ = StreamTarget::end();
     std::shared_ptr<PauseControlTeam> pause_team_;
     bool paused_read_ = false;
+    // `follow`: the file is still being written. Reading into its end would hand the demuxer half a
+    // picture and leave the context at EOF, so wait while the file grows and there is little left.
+    bool follow_ = false;
+    int64_t follow_size_ = -1;
+    std::chrono::steady_clock::time_point follow_grew_;
     bool just_started_ = true;
     std::shared_ptr<SpeedControlTeam> speed_team_;
     std::atomic_int speed_skip_frames_ = 0;
@@ -702,6 +707,36 @@ public:
             }
         }
     }
+    bool atGrowingEnd() {
+        AVIOContext* pb = ictx_.raw()->pb;
+        const int64_t size = pb ? avio_size(pb) : -1;
+        if (size < 0) {
+            return false;
+        }
+        const auto now = std::chrono::steady_clock::now();
+        if (size != follow_size_) {
+            if (follow_size_ >= 0 && eof_sent_) {
+                avio_seek(pb, avio_tell(pb), SEEK_SET);   // the writer stalled and went on: clear EOF
+                eof_sent_ = false;
+            }
+            follow_size_ = size;
+            follow_grew_ = now;
+        }
+        if (now - follow_grew_ > std::chrono::seconds(2)) {
+            return false;                                 // finished: read to the real end
+        }
+        return size - avio_tell(pb) < followMargin();
+    }
+    // Room for the demuxer to see where the next picture starts: a few average pictures.
+    int64_t followMargin() {
+        auto lock = std::lock_guard<decltype(seek_table_mutex_)>(seek_table_mutex_);
+        const size_t entries = seek_table_.size();
+        if (entries < 2) {
+            return 1 << 20;
+        }
+        const size_t span = std::min<size_t>(entries - 1, 30);
+        return 4 * static_cast<int64_t>((seek_table_.back().bytes - seek_table_[entries - 1 - span].bytes) / span);
+    }
     void doStop() {
         logstream << "video_stream_ " << video_stream_ << " stopping in " << stop_delay_;
         node_stop_ts_ = addTS(wallclock.absolute_ts(), stop_delay_);
@@ -806,6 +841,10 @@ public:
                     return;
                 }
             }
+        }
+        if (follow_ && play_direction_ == IPlaybackControl::EPlaybackDirection::pd_Forward && atGrowingEnd()) {
+            std::this_thread::sleep_for(5ms);
+            return;
         }
         av::Packet pkt = input_.read();
 
@@ -1131,6 +1170,9 @@ public:
         }
         if (params.count("loop") > 0) {
             loop_ = params["loop"];
+        }
+        if (params.count("follow") > 0) {
+            follow_ = params["follow"];
         }
         if (params.count("loop_continuous_ts") > 0) {
             loop_continuous_ts_ = params["loop_continuous_ts"];
