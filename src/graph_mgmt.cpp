@@ -314,20 +314,35 @@ bool NodeWrapper::interrupt(bool optional) {
     }
 }
 
-static void processNode(std::shared_ptr<Node> node)
+// Runs `work` on the node's thread with the node locked, unless a seek has paused it. Everything
+// that reads a node's input edges goes through here: a seek pauses the nodes, takes each lock once
+// and then drains the edges between them from the control thread, and a queue takes one consumer
+// at a time.
+template<typename Work> static bool runUnlessPaused(const std::shared_ptr<Node> &node, Work work)
 {
-    bool paused;
     {
         NodeLocker lock(node);
-        paused = node->isPausedProcessing();
-        if (!paused) {
-            node->process();
+        if (!node->isPausedProcessing()) {
+            work();
+            return true;
         }
     }
-    if (paused) {
-        // TODO: need to add some event for unpase
-        std::this_thread::sleep_for(1us);
-    }
+    // TODO: need to add some event for unpase
+    std::this_thread::sleep_for(1us);
+    return false;
+}
+
+// One iteration of a node's loop. Returns true when it was spent consuming an EOF marker.
+static bool processNode(const std::shared_ptr<Node> &node)
+{
+    bool eof = false;
+    runUnlessPaused(node, [&]() {
+        eof = node->consumeEofIfPresent();
+        if (!eof) {
+            node->process();
+        }
+    });
+    return eof;
 }
 
 void NodeWrapper::threadFunction() {
@@ -353,14 +368,12 @@ void NodeWrapper::threadFunction() {
                         return;
                     }
                     if (dowork_) {
-                        if (!node->consumeEofIfPresent()) {
-                            processNode(node);
-                        }
+                        processNode(node);
                     } else if (node_flushable) {
                         // told to finish work
                         // and Node is IFlushable
                         // so flush it
-                        node_flushable->flush();
+                        runUnlessPaused(node, [&]() { node_flushable->flush(); });
                     } else {
                         // Told to finish work, and the node has no flushing interface.
                         // Don't call process() again: stop() delivers a single wake-up per edge.
@@ -381,14 +394,13 @@ void NodeWrapper::threadFunction() {
                         logstream << "BUG: race condition detected, node_==nullptr in threadFunction() !!! (dumb Node loop)";
                         return;
                     }
-                    if (node->consumeEofIfPresent()) {
+                    if (processNode(node)) {
                         logstream << "Node " << name_ << " consumed EOF marker.";
                         break;
                     }
-                    processNode(node);
                 }
                 if (node_flushable) {
-                    node_flushable->flush();
+                    while (!runUnlessPaused(node, [&]() { node_flushable->flush(); })) {}
                 }
                 logstream << "Node " << name_ << " stopped processing because it was told to do so.";
             }
