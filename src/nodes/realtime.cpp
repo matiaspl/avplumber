@@ -927,6 +927,10 @@ public:
                 rows.push_back({entry.key, entry.at_ns, entry.detail.empty() ? int64_t(0) : entry.detail[0]});
             res["released"] = rows;
             return res;
+        } else if (name == "position_ms") {
+            // The last frame's place in its file; null when none has said (frame_metadata "frame_ts").
+            const int64_t place = last_frame_timestamp_;
+            return place >= 0 ? Parameters(place) : Parameters();
         } else if (name == "delay") {
             Parameters res;
             AVTS team_delay = team_ ? team_->getUserDelayTS() : 0;
