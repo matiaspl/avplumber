@@ -410,6 +410,18 @@ public:
         return earliest_stream_.lock();
     }
 
+    /// Whether every node of this team, linked to no other, plays what `input` reads.
+    bool playsOnly(const std::shared_ptr<IPlaybackControl> &input) {
+        if (!getLinkedTeams().empty()) return false;
+        for (const auto& weak_target : seek_targets_) {
+            auto node = std::dynamic_pointer_cast<Node>(weak_target.lock());
+            if (!node) continue;
+            auto edge = node->sourceEdge();
+            if (!edge || edge->findNodeUp<IPlaybackControl>() != input) return false;
+        }
+        return true;
+    }
+
     void teamLinked(std::shared_ptr<RealTimeTeam> team, bool synchronize) override {
         if (synchronize) {
             flushAndSeek(StreamTarget::now());
@@ -449,6 +461,15 @@ public:
                             }
                             if (seek_target.isTimestampRelative()) {
                                 target.ts = addTS(seek_target.ts, av::Timestamp(current_wallclock, {1, 1000}));
+                            }
+                            // Of one file, the picture's place in it says exactly where that is. A
+                            // recorder that corrected its clock wrote some wall-clock times twice.
+                            const int64_t place = p_time->getCurrentFrameTimestamp();
+                            if (place >= 0 && playsOnly(streams_in) &&
+                                    (seek_target.isTimestampRelative() || seek_target.frame_number == 0)) {
+                                target.type = StreamTarget::ETargetType::tt_Timestamp;
+                                target.ts = av::Timestamp(place, {1, 1000});
+                                if (seek_target.isTimestampRelative()) target.ts = addTS(seek_target.ts, target.ts);
                             }
                         }
                         if (seek_target.isTimestamp()) {

@@ -1,5 +1,6 @@
 #include "format_input.hpp"
 #include "stream_routing.hpp"
+#include <deque>
 #include <mutex>
 #include <string_view>
 #include <iostream>
@@ -103,8 +104,13 @@ protected:
     // instead of a jump back to the start of the file on each pass.
     bool loop_continuous_ts_ = false;
     av::Timestamp loop_offset_ = NOTS;
-    av::Timestamp pass_start_ = NOTS; // earliest timestamp of the current pass, before loop_offset_
-    av::Timestamp pass_end_ = NOTS;   // latest timestamp + duration of the current pass, before loop_offset_
+    av::Timestamp pass_start_ = NOTS; // earliest timestamp read, before loop_offset_
+    av::Timestamp pass_end_ = NOTS;   // latest timestamp + duration read, before loop_offset_
+    // Where the latest passes begin on that timeline, and what each is shifted by: a decoded frame's
+    // place in the file (fileTime). A frame may be of an earlier pass than the one being read.
+    struct LoopPass { av::Timestamp start; av::Timestamp offset; };
+    std::deque<LoopPass> loop_passes_;
+    std::mutex loop_passes_mutex_;
     // After a forward loop, the next video packet: when it is not a keyframe (a file that begins
     // with predicted pictures, a transport stream cut mid-GOP), it is marked (markStreamRestart),
     // so the decoder does not predict the new pass from the last pass's pictures. A pass that
@@ -459,7 +465,8 @@ public:
         if (frame_metadata_ == 0) {
             return;
         }
-        av::Timestamp video_ts = frame.pts();
+        const av::Timestamp frame_pts = fileTime(frame.pts());
+        av::Timestamp video_ts = frame_pts;
         av::Timestamp input_ts = video_ts;
         av::Timestamp output_ts = video_ts;
         av::Timestamp wallclock_ts = video_ts;
@@ -471,7 +478,7 @@ public:
                 switch (timestamp_source_) {
                     case ETimestampSource::ts_Input:
                         {
-                            input_ts = frame.pts();
+                            input_ts = frame_pts;
                             uint64_t v = rescaleTS(input_ts, {1, 1000}).timestamp();
                             auto it = std::lower_bound(ts_offsets_.cbegin(), ts_offsets_.cend(), v, [](const TSOffsetEntry& e, int64_t value) {
                                 return e.changed_at - e.input_ts_diff < value;
@@ -489,7 +496,7 @@ public:
                         break;
                     case ETimestampSource::ts_Wallclock:
                         {
-                            wallclock_ts = frame.pts();
+                            wallclock_ts = frame_pts;
                             uint64_t v = rescaleTS(wallclock_ts, {1, 1000}).timestamp();
                             auto it = std::lower_bound(ts_offsets_.cbegin(), ts_offsets_.cend(), v, [](const TSOffsetEntry& e, int64_t value) {
                                 return e.changed_at - e.wallclock_diff < value;
@@ -507,7 +514,7 @@ public:
                         break;
                     default:
                         {
-                            video_ts = frame.pts();
+                            video_ts = frame_pts;
                             uint64_t v = rescaleTS(wallclock_ts, {1, 1000}).timestamp();
                             auto it = std::lower_bound(ts_offsets_.cbegin(), ts_offsets_.cend(), v, [](const TSOffsetEntry& e, int64_t value) {
                                 return e.changed_at < value;
@@ -568,6 +575,12 @@ public:
         input_.enableStream(index);
     }
     virtual void seekAndPause(StreamTarget target) {
+        {
+            // Everything queued is gone: the file's own timestamps apply again.
+            std::lock_guard<std::mutex> lock(loop_passes_mutex_);
+            loop_passes_.clear();
+            loop_offset_ = NOTS;
+        }
         auto lock = std::lock_guard<decltype(seek_mutex_)>(seek_mutex_);
         seek_target_ = target;
         resolveSeekTarget(seek_target_);
@@ -577,8 +590,10 @@ public:
     void loopForward() {
         if (loop_continuous_ts_ && pass_end_.isValid()) {
             av::Timestamp span = addTS(pass_end_, negateTS(pass_start_));
+            std::lock_guard<std::mutex> lock(loop_passes_mutex_);
             loop_offset_ = loop_offset_.isValid() ? addTS(loop_offset_, span) : span;
-            pass_start_ = pass_end_ = NOTS;
+            loop_passes_.push_back({addTS(pass_start_, loop_offset_), loop_offset_});
+            if (loop_passes_.size() > 64) loop_passes_.pop_front();
         }
         restart_pending_ = true;
         // Back to the start: to the first video packet's decode timestamp, not the stream's start
@@ -592,6 +607,13 @@ public:
             to_first_packet = seek_table_.empty();
         }
         seek(to_first_packet ? StreamTarget::from_timestamp(first_video_dts_) : start_ts_);
+    }
+    av::Timestamp fileTime(const av::Timestamp &ts) {
+        std::lock_guard<std::mutex> lock(loop_passes_mutex_);
+        for (auto pass = loop_passes_.rbegin(); ts.isValid() && pass != loop_passes_.rend(); ++pass) {
+            if (ts >= pass->start) return addTS(ts, negateTS(pass->offset));
+        }
+        return ts;
     }
     void continueLoopTimeline(av::Packet &pkt) {
         av::Timestamp ts = pkt.pts().isNoPts() ? pkt.dts() : pkt.pts();
