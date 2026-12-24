@@ -127,7 +127,10 @@ protected:
                 // The timestamp is read first: writing hands the packet's data to the muxer.
                 const int64_t trace_key = sync_trace_ && pkt.pts().isValid()
                     ? pkt.pts().timestamp({1, 1000000000}) : INT64_MIN;
-                octx_.writePacket(pkt);
+                // libavformat's interleaving holds packets back and writes several at once: the
+                // position noted above would not be this one's. The muxer node has ordered them.
+                if (write_seek_table_) octx_.writePacketDirect(pkt);
+                else octx_.writePacket(pkt);
                 if (trace_key != INT64_MIN) sync_trace_->add(trace_key, avp::monotonicNowNs());
                 errors_ = 0;
             } catch (std::exception &e) {
