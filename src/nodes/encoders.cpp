@@ -1,5 +1,4 @@
 #include "node_common.hpp"
-#include <unordered_set>
 #include <avcpp/codeccontext.h>
 #include <avcpp/avutils.h>
 #include "../hwaccel.hpp"
@@ -9,8 +8,9 @@
 
 template<typename Child, typename EncoderContext, typename InputFrame> class Encoder: public NodeSISO<InputFrame, av::Packet>, public IEncoder, public ReportsFinishByFlag, public IFlushable, public avp::mixer::CutLatencyObserver {
 protected:
+    // A copy of its own, for the nodes that ask: the parameters of an output's stream are freed with
+    // the output, and this encoder runs on when a new one takes its place.
     AVCodecParameters* codecpar_ = nullptr;
-    std::unordered_set<AVCodecParameters*> codecpars_;
     av::Codec codec_;
     EncoderContext enc_;
     std::recursive_mutex mutex_;
@@ -53,6 +53,10 @@ protected:
         if (auto probe = this->cutLatencyProbe(); probe && pkt.pts().isValid())
             probe->timing.encoderOutput(pkt.pts().timestamp(enc_.timeBase()), emitted);
     }
+    void copyParametersTo(AVCodecParameters *to) {
+        const int r = avcodec_parameters_from_context(to, enc_.raw());
+        if (r < 0) throw Error("Couldn't copy the encoder's parameters: " + av::error2string(r));
+    }
     virtual void initEncoderPreOpen(av::Stream&) {
     }
     virtual void initEncoderPostOpen() {
@@ -76,6 +80,9 @@ public:
         hwaccel_(hwaccel) {
         this->auto_eof_ = false;
     };
+    ~Encoder() {
+        avcodec_parameters_free(&codecpar_);
+    }
     av::Dictionary& options() {
         return options_;
     }
@@ -124,11 +131,10 @@ public:
             
             logstream << "encoder bitrate after open: " << enc_.bitRate();
             initEncoderPostOpen();
+            if (codecpar_) copyParametersTo(codecpar_);
         }
-        for (AVCodecParameters* cpar: codecpars_) {
-            // FIXME does it really make sense? maybe better do it right after opening and on stream adding
-            avcodec_parameters_from_context(cpar, enc_.raw());
-        }
+        // Only the stream asked for: the muxer calls this for each stream before its header is written.
+        if (!stream.isNull()) copyParametersTo(stream.raw()->codecpar);
     }
     virtual void setOutput(av::Stream &stream, av::FormatContext &octx) {
         if ( (!codec_.isNull()) && (!octx.outputFormat().codecSupported(codec_)) ) {
@@ -143,9 +149,10 @@ public:
             stream.setFrameRate(fr);
         }
         
-        codecpars_.insert(stream.raw()->codecpar);
         if (codecpar_ == nullptr) {
-            codecpar_ = stream.raw()->codecpar;
+            codecpar_ = avcodec_parameters_alloc();
+            ensureNotNull(codecpar_, "couldn't allocate codec parameters");
+            if (enc_.isOpened()) copyParametersTo(codecpar_);
         }
         enc_flags_ = octx.outputFormat().isFlags(AVFMT_GLOBALHEADER) ? AV_CODEC_FLAG_GLOBAL_HEADER : 0;
 
