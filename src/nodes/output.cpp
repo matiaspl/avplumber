@@ -42,6 +42,22 @@ protected:
     bool udp_ = false;   // the url's protocol is udp: its paced send queue can fill
     uint64_t queue_full_drops_ = 0;   // since the last line about them
     std::chrono::steady_clock::time_point queue_full_logged_{};
+    std::string udp_url_;
+    av::Dictionary udp_options_;
+    uint64_t unsent_ = 0;   // packets lost since the first failed send of an outage
+    std::chrono::steady_clock::time_point reopened_{};
+    /// The system refused a datagram (no route to the host, an interface that is down). A receiver
+    /// of UDP copes with lost packets, so the output waits for the network, however long it takes:
+    /// it neither finishes nor reaches `on_error` and `auto_restart`.
+    void recoverUdp(const char *reason) {
+        ++unsent_;
+        const auto now = std::chrono::steady_clock::now();
+        if (now - reopened_ < std::chrono::seconds(1)) return;
+        reopened_ = now;
+        logstream << "output: cannot send: " << reason << "; " << unsent_ << " packet(s) lost, opening the socket again";
+        const int result = avp::reopenUdp(octx_.raw(), udp_url_, udp_options_.raw());
+        if (result < 0) logstream << "output: cannot open the socket: " << av::error2string(result);
+    }
     void commitPendingSeekEntries() {
         if (seek_table_entries_.empty()) {
             return;
@@ -133,6 +149,12 @@ protected:
                 else octx_.writePacket(pkt);
                 if (trace_key != INT64_MIN) sync_trace_->add(trace_key, avp::monotonicNowNs());
                 errors_ = 0;
+                // A paced sender reports a refused datagram at a later write, so one that succeeds
+                // right after the socket was opened says nothing yet.
+                if (unsent_ && std::chrono::steady_clock::now() - reopened_ > std::chrono::seconds(1)) {
+                    logstream << "output: sending again, " << unsent_ << " packet(s) were lost";
+                    unsent_ = 0;
+                }
             } catch (std::exception &e) {
                 // FFmpeg's paced UDP sender (bitrate=, fifo_size=) reports its full send queue as
                 // ENOMEM. An encoder catching up after a stall overfills it for a moment; that
@@ -149,6 +171,11 @@ protected:
                         queue_full_drops_ = 0;
                         queue_full_logged_ = now;
                     }
+                    return;
+                }
+                // Only what the socket reported: a packet the muxer refuses is an error like the rest.
+                if (udp_ && octx_.raw() && octx_.raw()->pb && octx_.raw()->pb->error < 0) {
+                    recoverUdp(e.what());
                     return;
                 }
                 logstream << "writePacket failed: " << e.what();
@@ -207,6 +234,10 @@ protected:
         logstream << "output url: " << url;
         const char *protocol = avio_find_protocol_name(url.c_str());
         r->udp_ = protocol && std::string(protocol) == "udp";
+        if (r->udp_) {
+            r->udp_url_ = url;
+            if (params.count("options") > 0) r->udp_options_ = parametersToDict(params["options"]);
+        }
         
         av::OutputFormat ofmt(format, url);
         octx.setFormat(ofmt);

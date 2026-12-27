@@ -979,6 +979,11 @@ packet only when its output queue has room.
 whose protocol queues or drops (UDP), not one that waits for a peer. An event loop only logs a node's
 exception, so `on_error` and `auto_restart` have no effect on `mux_nb` and `output_nb`.
 
+A `udp://` output outlives a network that refuses its datagrams (no route to the host, an interface that
+is down): it drops the packets, opens the socket again once a second, and sends on when the network is
+back. Such an error never reaches `on_error` or `auto_restart`, and the log says how many packets were lost.
+With any other protocol, the node ends when writing has failed for more than 3 seconds.
+
 Format of binary seek table: 16-byte records containing:
 * timestamp of the frame in milliseconds: int64_t
 * bytes offset in the output file: uint64_t
