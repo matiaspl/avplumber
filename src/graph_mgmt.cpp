@@ -218,6 +218,10 @@ bool NodeWrapper::stopAndWait() {
     bool r = interrupt(true);
     if (!r) {
         r = stop();
+    } else if (!isWorking()) {
+        // Created, but not started: no thread destroys the interrupted node, and the next start
+        // would take it as it is, to finish at once. stop() destroys it.
+        stop();
     }
     join();
 
