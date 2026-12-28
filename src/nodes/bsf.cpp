@@ -6,8 +6,6 @@ extern "C" {
 class BitStreamFilterNode: public NodeSISO<av::Packet, av::Packet>, public IEncoder /* not really */, public IFlushable, public ReportsFinishByFlag {
 protected:
     AVBSFContext* ctx_ = nullptr;
-    AVCodecParameters* out_codecpar_ = nullptr;
-    bool extradata_updated_ = false;
     std::string filter_string_;
 
     std::shared_ptr<IEncoder> upstreamEncoder(const std::string &call) {
@@ -18,7 +16,7 @@ protected:
         return enc;
     }
 
-    void initFilter(av::Stream &stream, std::shared_ptr<IEncoder> enc) {
+    void initFilter(std::shared_ptr<IEncoder> enc) {
         if (ctx_) {
             return;
         }
@@ -49,13 +47,16 @@ protected:
             throw Error("Couldn't initialize BSF context: " + av::error2string(ret));
         }
 
-        ret = avcodec_parameters_copy(stream.raw()->codecpar, context->par_out);
-        if (ret < 0) {
+        ctx_ = context.release();
+    }
+
+    // The stream is only written to here, while its output opens: it is freed with the output, and
+    // this node runs on. A filter that learns more from the first packet (aac_adtstoasc) attaches it
+    // to that packet, and muxers take it from there.
+    void copyParametersTo(av::Stream &stream) {
+        if (avcodec_parameters_copy(stream.raw()->codecpar, ctx_->par_out) < 0) {
             throw Error("Couldn't copy output parameters from BSF");
         }
-        stream.setTimeBase(context->time_base_out);
-        out_codecpar_ = stream.raw()->codecpar;
-        ctx_ = context.release();
     }
 
     void ensureFilterReady() {
@@ -82,8 +83,8 @@ public:
     }
 
     virtual AVCodecParameters* codecParameters() {
-        if (out_codecpar_) {
-            return out_codecpar_;
+        if (ctx_) {
+            return ctx_->par_out;
         }
         return upstreamEncoder("codecParameters")->codecParameters();
     }
@@ -102,19 +103,16 @@ public:
         std::shared_ptr<IEncoder> enc = upstreamEncoder("openEncoder");
         enc->openEncoder(stream);
         if (!stream.isNull()) {
-            initFilter(stream, enc);
+            initFilter(enc);
+            copyParametersTo(stream);
+            stream.setTimeBase(ctx_->time_base_out);
         }
     }
 
     virtual void setOutputPostOpen(av::Stream &stream, av::FormatContext &octx) {
         upstreamEncoder("setOutputPostOpen")->setOutputPostOpen(stream, octx);
         ensureFilterReady();
-        out_codecpar_ = stream.raw()->codecpar;
-        int ret = avcodec_parameters_copy(out_codecpar_, ctx_->par_out);
-        if (ret < 0) {
-            throw Error("Couldn't copy output parameters from BSF");
-        }
-        //out_codecpar_->codec_tag = 0;
+        copyParametersTo(stream);
     }
 
     virtual void process() {
@@ -165,10 +163,6 @@ protected:
                 tmppkt.setComplete(true);
                 av::Packet &outpkt = tmppkt; //.clone();
                 outpkt.setTimeBase(ctx_->time_base_out);
-                if ((!extradata_updated_) && out_codecpar_) {
-                    avcodec_parameters_copy(out_codecpar_, ctx_->par_out);
-                    extradata_updated_ = true;
-                }
                 this->sink_->put(outpkt);
             } else if ( (ret == AVERROR(EAGAIN)) || (ret == AVERROR_EOF) ) {
                 break;
