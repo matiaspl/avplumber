@@ -1142,7 +1142,7 @@ def _is_srt_listener(url: str) -> bool:
 def _build_record_output(avp, api, edge: str, r: "mixer_config.Rendition", *, codec: str,
                          enc_format: str, color: dict, output_format=None, hdr_metadata=None,
                          prefix: str = "", group: str = OUTPUT_GROUP, failure_mode: str = "panic",
-                         metal: bool = False, audio_edge: str | None = None) -> None:
+                         metal: bool = False, audio_edge: str | None = None, high_priority: bool = False) -> None:
     """``force_fps -> assume_format -> nvenc -> mux -> output``, nodes named ``<prefix or id>_*``.
     An MXL target is packed to v210 on the GPU instead of encoded (``cuda_to_v210`` in place of
     ``assume_format -> nvenc``) and published as the video flow ``r.flow`` of the domain ``r.url``.
@@ -1177,11 +1177,16 @@ def _build_record_output(avp, api, edge: str, r: "mixer_config.Rendition", *, co
                                "real_pixel_format": enc_format}),
         ("EncVideo", {"name": name("encoder"), "src": name("video"), "dst": name("encoded"),
                       "codec": codec, "hwaccel": HWACCEL,
+                      # The host's encoder service is shared: when it is short, the program goes first.
+                      **({"high_priority": True} if metal and high_priority else {}),
                       **({"hdr_metadata": hdr_metadata} if hdr_metadata else {}),
                       **({"show_keyframes": {"every": gop, "rate": mixer_config.rate_text(r.fps)}} if show else {}),
                       "options": {"b": bitrate, "maxrate": bitrate, "bufsize": bitrate,
                                   "g": gop, "bf": 0, "preset": r.preset,
                                   "tune": "ll", "profile": profile, **dpb_options(r.dpb_size), **color,
+                                  # Live pictures: without it a busy host delays VideoToolbox's encoder, and the
+                                  # full queue in front of it holds back an AUX compositor.
+                                  **({"realtime": 1} if metal else {}),
                                   **({"forced-idr": 1} if show else {})}})]),
         ("Mux", {"name": name("mux"),
                  "src": [name("encoded"), audio_edge] if audio_edge and not mxl else [name("encoded")],
@@ -1340,7 +1345,7 @@ def _build_renditions(avp, api, options: MixerOptions, renditions, feeds, *,
             _build_record_output(avp, api, scaled, r, codec=codec, enc_format=enc_format,
                                  color=target.tags, output_format=options.output_format,
                                  hdr_metadata=_hdr_metadata(r, target), metal=metal,
-                                 audio_edge=record_audio_edges.get(r.id),
+                                 audio_edge=record_audio_edges.get(r.id), high_priority=True,
                                  group=LISTEN_OUTPUT_GROUP if listen else OUTPUT_GROUP)
             continue
         if metal:

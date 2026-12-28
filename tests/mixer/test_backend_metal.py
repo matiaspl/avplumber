@@ -174,6 +174,22 @@ def test_a_metal_bus_goes_out_as_hevc_over_udp(monkeypatch):
     assert (kind, output["url"], output["auto_restart"]) == ("BroadcastMpegtsOutput", "udp://127.0.0.1:5600", "off")
 
 
+def test_the_program_encoder_goes_before_the_buses(monkeypatch):
+    """VideoToolbox serves every encoder of the host: all keep up with live pictures, the program first."""
+    from pyplumber.mixer import application
+    from pyplumber.mixer.config import Rendition
+
+    bus = _metal_bus(monkeypatch, UDP_HEVC)[1]["aux_view_encoder"][1]
+    built = []
+    monkeypatch.setattr(application, "add_nodes", lambda avp, api, specs, **_: built.extend(specs))
+    rendition = Rendition("pgm", "udp://127.0.0.1:5601", 1920, 1080, 30, codec="hevc_videotoolbox")
+    application._build_renditions(None, None, SimpleNamespace(output_format=None), [rendition], "program",
+                                  canvas=(1920, 1080), working_format="bgra", backend=MetalMixerBackend())
+    program = next(params for _, params in built if params["name"] == "pgm_encoder")
+    assert program["high_priority"] is True and "high_priority" not in bus
+    assert program["options"]["realtime"] == bus["options"]["realtime"] == 1
+
+
 def test_only_the_metal_backend_builds_a_udp_bus(monkeypatch):
     with pytest.raises(ConfigError, match="metal backend"):
         _metal_bus(monkeypatch, UDP_HEVC, backend=SimpleNamespace(name="cuda"))

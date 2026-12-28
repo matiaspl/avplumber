@@ -925,6 +925,10 @@ Encodes video or audio frames.
     that don't buffer data (otherwise bad things like repeated
     timestamps may happen), replace PTS & DTS in outgoing packet with
     incoming PTS
+-   `high_priority` (bool) - default `false`, macOS only: run the node's thread at the
+    user-interactive QoS class. VideoToolbox encodes at the priority of the calling thread, so on
+    a busy host this encoder is served before the others. The mixer sets it for its program
+    renditions and not for the AUX buses.
 
 ### `packet_relay`
 

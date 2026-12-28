@@ -5,6 +5,10 @@
 #include "../hdr_metadata.hpp"
 #include "../mixer/primitives/CutLatencyProbe.hpp"
 #include "../ClockOrigin.hpp"
+#ifdef __APPLE__
+#include <cstring>
+#include <pthread.h>
+#endif
 
 template<typename Child, typename EncoderContext, typename InputFrame> class Encoder: public NodeSISO<InputFrame, av::Packet>, public IEncoder, public ReportsFinishByFlag, public IFlushable, public avp::mixer::CutLatencyObserver {
 protected:
@@ -15,6 +19,7 @@ protected:
     EncoderContext enc_;
     std::recursive_mutex mutex_;
     av::Dictionary options_;
+    bool high_priority_ = false;
     int enc_flags_ = 0;
     bool timestamps_passthrough_ = false;
     Parameters hdr_metadata_;   // optional static HDR side data, serialised verbatim (see hdr_metadata.hpp)
@@ -161,7 +166,18 @@ public:
             initEncoderPreOpen(fake_stream /*stream*/);
         }
     }
+    void setHighPriority(bool high_priority) {
+        high_priority_ = high_priority;
+    }
     virtual void start() {
+#ifdef __APPLE__
+        // Runs on the node's own thread. VideoToolbox encodes in another process, which works for each
+        // caller at the priority of the thread that sent the frame.
+        if (high_priority_) {
+            const int error = pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+            if (error != 0) logstream << "encoder thread priority not raised: " << std::strerror(error);
+        }
+#endif
         openEncoder();
     }
     virtual void flush() {
@@ -240,6 +256,7 @@ public:
         if (params.count("options") > 0) {
             r->options() = parametersToDict(params["options"]);
         }
+        r->setHighPriority(params.value("high_priority", false));
         if (params.count("sync_trace") > 0 && avp::SyncTrace::enabled()) {
             r->sync_trace_ = avp::namedSyncTrace(params["sync_trace"].template get<std::string>());
         }
