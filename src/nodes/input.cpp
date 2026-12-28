@@ -7,7 +7,7 @@
 // FormatInput's, shared with `input_rec`.
 
 class StreamInput: public NodeSingleOutput<av::Packet>, public IStreamsInput, public ReportsFinishByFlag,
-                   public IStoppable, public IInterruptible, public IReturnsObjects, public IInputsObjects {
+                   public IStoppable, public IInterruptible, public IAbortsInit, public IReturnsObjects, public IInputsObjects {
 protected:
     FormatInput input_;
     StreamRoutingSink *routes_ = nullptr; // the sink when `routing` replaces `dst`
@@ -99,6 +99,9 @@ public:
     }
     virtual void interrupt() {
         stop();
+    }
+    void abortInit() override {
+        input_.abort();
     }
     virtual ~StreamInput() {
         // see comment in process() "Got null packet"

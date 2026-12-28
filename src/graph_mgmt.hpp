@@ -52,6 +52,10 @@ protected:
     std::string last_error_;
     Parameters params_;
     std::recursive_mutex start_stop_mutex_;
+    // start_stop_mutex_ is held during a node's init(), so abortInit() finds the node here.
+    std::mutex initializing_mutex_;
+    std::shared_ptr<IAbortsInit> initializing_;
+    void setInitializing(std::shared_ptr<IAbortsInit> node);
     void threadFunction();
     void reportException(const std::string &message);
     #ifdef PYTHON_MODULE
@@ -65,7 +69,11 @@ protected:
         return std::dynamic_pointer_cast<NonBlockingNodeBase>(node_) != nullptr;
     }
 public:
-    void createNode();
+    // `check_wanted` throws if the node is no longer wanted. It runs once abortInit() can reach the
+    // node, so a request made before that is not lost.
+    void createNode(const std::function<void()> &check_wanted = {});
+    // Makes an init() in progress on another thread fail soon, if the node can do that.
+    void abortInit();
     inline decltype(group_)& group() {
         return group_;
     }
@@ -167,8 +175,12 @@ protected:
     // holding it while joining that callback's worker.
     std::mutex state_request_mutex_;
     bool startup_in_progress_ = false;
+    // A stop came after the management thread took up its current request, even if a start followed.
+    std::atomic_bool stop_requested_ {false};
+    std::shared_ptr<NodeWrapper> creating_; // the node startNodesInternal() is creating
     Event mgmt_thread_wakeup_;
     void goToState(State desired, bool automatic = false);
+    void createNodeUnlessStopped(NodeWrapper &node, const std::function<void()> &check_wanted);
     std::thread mgmt_thread_;
     bool is_sorted_ = false;
     std::unique_lock<decltype(busy_)> getLock() {

@@ -92,7 +92,20 @@ bool NodeWrapper::start() {
     }
 }
 
-void NodeWrapper::createNode() {
+void NodeWrapper::setInitializing(std::shared_ptr<IAbortsInit> node) {
+    std::lock_guard<std::mutex> lock(initializing_mutex_);
+    initializing_ = std::move(node);
+}
+
+void NodeWrapper::abortInit() {
+    std::lock_guard<std::mutex> lock(initializing_mutex_);
+    if (initializing_) {
+        logstream << "Aborting the creation of node " << name_;
+        initializing_->abortInit();
+    }
+}
+
+void NodeWrapper::createNode(const std::function<void()> &check_wanted) {
     std::unique_lock<decltype(start_stop_mutex_)> lock(start_stop_mutex_);
     if (node_==nullptr) {
         auto produceObject = [&]() {
@@ -124,8 +137,12 @@ void NodeWrapper::createNode() {
             std::shared_ptr<IInitAfterCreate> node_init = std::dynamic_pointer_cast<IInitAfterCreate>(node_);
             if (node_init) {
                 try {
+                    setInitializing(std::dynamic_pointer_cast<IAbortsInit>(node_));
+                    if (check_wanted) check_wanted();
                     node_init->init(*manager_->edges(), params_);
+                    setInitializing(nullptr);
                 } catch (std::exception &e) {
+                    setInitializing(nullptr);
                     logstream << "Node " << name_ << " init failed: " << e.what();
                     node_ = nullptr;
                     throw;
@@ -681,7 +698,28 @@ void NodeGroup::goToState(State desired, bool automatic) {
     if (desired != State::RESTART || !startup_in_progress_) {
         ++start_id_;
     }
+    if (desired == State::STOPPED || desired == State::FINISH_THREAD) {
+        stop_requested_ = true;
+        // The management thread serves this request after the creation in progress, which for an
+        // input that waits for its source can take as long as its timeout.
+        if (creating_) creating_->abortInit();
+    }
     mgmt_thread_wakeup_.signal();
+}
+
+void NodeGroup::createNodeUnlessStopped(NodeWrapper &node, const std::function<void()> &check_wanted) {
+    auto setCreating = [this](std::shared_ptr<NodeWrapper> creating) {
+        std::lock_guard<std::mutex> lock(state_request_mutex_);
+        creating_ = std::move(creating);
+    };
+    setCreating(node.shared_from_this());
+    try {
+        node.createNode(check_wanted);
+    } catch (...) {
+        setCreating(nullptr);
+        throw;
+    }
+    setCreating(nullptr);
 }
 
 void NodeGroup::reportException(const std::string &message) {
@@ -750,13 +788,19 @@ decltype(NodeGroup::start_id_)::value_type NodeGroup::startNodesInternal() {
         auto lock = getLock();
         clearInternalEdges();
         decltype(start_id_)::value_type start_id = start_id_.load(std::memory_order_acquire);
-        doWithNodes([this, start_id](NodeWrapper &n) {
-            if (start_id == start_id_.load()) {
-                n.createNode();
-            } else {
+        auto checkWanted = [this, start_id]() {
+            // A stop may have come before start_id was read.
+            if (stop_requested_) {
+                throw NotReallyError("Stop of the group requested");
+            }
+            if (start_id != start_id_.load()) {
                 logstream << "Another start of the group requested (while creating)";
                 throw NotReallyError("Another start of the group requested");
             }
+        };
+        doWithNodes([this, &checkWanted](NodeWrapper &n) {
+            checkWanted();
+            createNodeUnlessStopped(n, checkWanted);
         }, false, "Creating");
         doWithNodes([this, start_id](NodeWrapper &n) {
             if (start_id == start_id_.load()) {
@@ -970,6 +1014,7 @@ NodeGroup::NodeGroup(NodeManager* manager, const std::string name):
             {
                 std::lock_guard<std::mutex> lock(state_request_mutex_);
                 desired = desired_state_.load();
+                stop_requested_ = false;
                 startup_in_progress_ = desired == State::STARTED || desired == State::RESTART;
                 if (desired == State::RESTART) {
                     // Consume this request under the same lock as goToState;
@@ -994,6 +1039,12 @@ NodeGroup::NodeGroup(NodeManager* manager, const std::string name):
                     }
                     retry = false;
                 } catch (std::exception &e) {
+                    if (stop_requested_) {
+                        // The start failed because of the stop, whose wakeup is still to be read.
+                        logstream << "Start cancelled by a stop: " << e.what();
+                        retry = false;
+                        continue;
+                    }
                     if (currentState() == desired) {
                         logstream << "BUG: state change caused exception but left currentState() == desired";
                     }

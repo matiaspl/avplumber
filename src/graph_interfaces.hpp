@@ -24,6 +24,15 @@ public:
     virtual void stop() = 0;
 };
 
+// A node whose init() may wait long, for a source that does not answer. abortInit() makes the init()
+// in progress on another thread fail soon; the node is not used after it.
+class IAbortsInit {
+public:
+    virtual void abortInit() = 0;
+    virtual ~IAbortsInit() {
+    }
+};
+
 class IInterruptible {
 public:
     virtual void interrupt() = 0;

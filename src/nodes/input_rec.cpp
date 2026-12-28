@@ -58,7 +58,7 @@ static const std::unordered_map<std::string, unsigned> frame_metadata_keys = {
 // loop, speed, pause, seek teams. Opening, probing and reading the input are FormatInput's,
 // shared with the plain forward reader `input`; add only playback control here.
 class RecordingInput: public NodeSingleOutput<av::Packet>, public IStreamsInput, public ReportsFinishByFlag, public IPlaybackControl,
-                   public IStoppable, public IInterruptible, public IReturnsObjects, public IInputsObjects, public ISeekAt, public ISpeed {
+                   public IStoppable, public IInterruptible, public IAbortsInit, public IReturnsObjects, public IInputsObjects, public ISeekAt, public ISpeed {
 protected:
     FormatInput input_;
     av::FormatContext &ictx_ = input_.ctx(); // for seeking and stream lookup; read through input_
@@ -1022,6 +1022,9 @@ public:
     }
     virtual void interrupt() {
         stop();
+    }
+    void abortInit() override {
+        input_.abort();
     }
     void speedChanged() override {
         speed_skip_frames_ = std::max(int(fabs(speed_team_->getSpeed()) + 0.5) - 1, 0);
