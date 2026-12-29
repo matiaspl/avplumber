@@ -2,7 +2,11 @@
 #include "node_common.hpp"
 #include "udp_output.hpp"
 #include <atomic>
+#include <cerrno>
+#include <cstdio>
+#include <cstring>
 #include <fstream>
+#include <unistd.h>
 #include "../ClockOrigin.hpp"
 
 #pragma pack(push)
@@ -81,12 +85,21 @@ protected:
         if (seek_table_bin_[current_seek_table_index_].is_open()) {
             seek_table_bin_[current_seek_table_index_].flush();
         }
+        // The link names the table beside it, not its path: a recording is read through another
+        // mount than it is written through (a replay worker's container had the absolute path
+        // nowhere, and could not seek), and it may be moved. A rename puts it in place, so a reader
+        // never finds it missing between two tables.
         auto publish = [this](const std::string& url) {
             if (url.empty()) {
                 return;
             }
-            unlink(url.c_str());
-            symlink((url + "." + std::to_string(current_seek_table_index_)).c_str(), url.c_str());
+            const std::string table = url + "." + std::to_string(current_seek_table_index_);
+            const std::string name = table.substr(table.find_last_of('/') + 1);
+            const std::string next = url + ".next";
+            unlink(next.c_str());
+            if (symlink(name.c_str(), next.c_str()) != 0 || rename(next.c_str(), url.c_str()) != 0) {
+                logstream << "output: cannot publish seek table " << url << ": " << strerror(errno);
+            }
         };
         publish(seek_table_url_);
         publish(seek_table_text_url_);

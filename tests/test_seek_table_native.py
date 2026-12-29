@@ -3,6 +3,7 @@
 libavformat's interleaving held pictures back until the sound for them came, and wrote several at once:
 they shared one position, taken before any was written. Played backwards, which goes from one position to
 the one before, a replay with sound showed one picture in five."""
+import os
 import struct
 import subprocess
 import time
@@ -15,8 +16,9 @@ from pyplumber import AVPlumber
 from pyplumber import node as n
 
 
-def test_each_picture_has_its_own_place_in_the_seek_table(tmp_path):
-    clip, output = tmp_path / "clip.mkv", tmp_path / "output.ts"
+def record(folder):
+    """Record four seconds with a seek table into *folder*; return the recording."""
+    clip, output = folder / "clip.mkv", folder / "output.ts"
     subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=30",
                     "-f", "lavfi", "-i", "sine=sample_rate=48000", "-t", "4", "-c:v", "mpeg4", "-g", "1", "-c:a", "aac",
                     str(clip)], check=True, capture_output=True, timeout=30)
@@ -45,6 +47,11 @@ def test_each_picture_has_its_own_place_in_the_seek_table(tmp_path):
             size = now
     finally:
         avp.shutdown()
+    return output
+
+
+def test_each_picture_has_its_own_place_in_the_seek_table(tmp_path):
+    output = record(tmp_path)
     data = (tmp_path / "output.ts+seek").read_bytes()
     table = [struct.unpack_from("<qQ", data, at)[1] for at in range(0, len(data) // 16 * 16, 16)]
     found = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v", "-show_entries", "packet=pos",
@@ -54,3 +61,18 @@ def test_each_picture_has_its_own_place_in_the_seek_table(tmp_path):
     # Nothing but the stream's own tables (PAT, PMT, SDT) and sound held back come before the picture.
     wrong = [(at, place) for at, place in zip(table, places) if not 0 <= place - at <= 4096]
     assert len(set(table)) == len(table) and not wrong, (len(table), len(set(table)), wrong[:5])
+
+
+def test_the_seek_table_is_found_where_the_recording_is_moved(tmp_path):
+    """The table is published as a link. With the path it was written at as its target, a replay worker
+    that has the recordings under another mount found nothing there, and could not seek."""
+    written = tmp_path / "written"
+    written.mkdir()
+    record(written)
+    link = written / "output.ts+seek"
+    assert os.readlink(link) in {f"output.ts+seek.{index}" for index in range(4)}
+    data = link.read_bytes()
+    moved = tmp_path / "moved"
+    written.rename(moved)
+    assert len(data) >= 16 and (moved / "output.ts+seek").read_bytes() == data
+    assert not (moved / "output.ts+seek.next").exists()
