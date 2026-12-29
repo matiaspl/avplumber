@@ -1417,6 +1417,20 @@ def build_application(cfg: mixer_config.MixerConfig, options: MixerOptions | Non
     return application
 
 
+def _page_audio_late_after(options: MixerOptions, cfg: "mixer_config.MixerConfig") -> float:
+    """How late (seconds) a page's sound may be and still be played, with room to spare.
+
+    The audio mixer sends a block at the deadline of the video tick holding its last sample: that
+    tick's time plus the mixer's latency. A tick starts up to a frame before the sample, so a
+    sample has the latency less a frame, and less the block it waits in; half of that is asked
+    for, at least 5 ms."""
+    fps_num, fps_den = mixer_config.rate_pair(cfg.fps)
+    latency_ms = options.mixer_latency_ms
+    if latency_ms is None:
+        latency_ms = cfg.latency_ms if cfg.latency_ms is not None else mixer_config.default_latency_ms(fps_num / fps_den)
+    return max(0.005, (latency_ms / 1000 - fps_den / fps_num) / 2)
+
+
 def _build_from_config(options: MixerOptions, cfg: "mixer_config.MixerConfig", api,
                        on_error: ExitStack, *, process_source=None) -> MixerApplication:
     """Sources, wipes and scenes from a JSON document; one chain per source."""
@@ -1516,7 +1530,8 @@ def _build_from_config(options: MixerOptions, cfg: "mixer_config.MixerConfig", a
                 # audio socket and stream raw f32le stereo; the mixer connects as a client.
                 audio_edge = build_browser_audio(avp, api, str(index),
                                                  f"{options.dmabuf_socket_dir}/{source.id}-audio.sock",
-                                                 group=group, event_loop=_pacing_loop(index))
+                                                 group=group, event_loop=_pacing_loop(index),
+                                                 late_after=_page_audio_late_after(options, cfg))
                 audio_edges.append((source.id, audio_edge))
         else:
             fps_num, fps_den = mixer_config.rate_pair(cfg.fps)

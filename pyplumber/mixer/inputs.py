@@ -174,16 +174,24 @@ def build_input(avp, api, tag: str, url: str, *, group: str, fps: int, fps_den: 
     return video_edge, audio_edge
 
 
-def build_browser_audio(avp, api, tag: str, socket: str, *, group: str, event_loop: str) -> str:
-    """Read the window's PCM stream and stamp it on the mixer clock."""
+def build_browser_audio(avp, api, tag: str, socket: str, *, group: str, event_loop: str,
+                        late_after: Optional[float] = None) -> str:
+    """Read the window's PCM stream and stamp it on the mixer clock.
+
+    The stream is raw samples: its timestamps count them. After a hole in it (the page loaded
+    again, the browser stalled) everything that follows is stamped as early as the hole was long,
+    and arrives that late. ``late_after`` (seconds) is how late the audio mixer still plays a
+    sample: later than that, pacing takes the sample's arrival as its time from then on. Left at
+    pacing's own 0.25 s, a page between the two stayed silent for as long as it played."""
     packets = f"input_{tag}_audio_packets"
     restart = {"auto_restart": "group"}
     _add_packet_input(avp, api, tag, {
         "url": f"unix:{socket}", "format": "f32le",
         "options": {"sample_rate": "48000", "ch_layout": "stereo", "probesize": "32"},
     }, group=group, live=True, routing={"a:0": packets}, demux=True, restart=restart, live_timeout=20)
+    realtime_params = None if late_after is None else {"negative_time_tolerance": late_after}
     return _decode_audio(avp, api, tag, packets, group=group, restart=restart, audio_sample_rate=48000,
-                         sync_team=None, realtime_params=None, event_loop=event_loop, native_rate=True)
+                         sync_team=None, realtime_params=realtime_params, event_loop=event_loop, native_rate=True)
 
 
 def _decode_audio(avp, api, tag, packets, *, group, restart, audio_sample_rate, sync_team,

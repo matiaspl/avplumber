@@ -1,5 +1,6 @@
 """Application API usable from another repository, without importing demo code."""
 from dataclasses import replace
+from fractions import Fraction
 import json
 import logging
 from pathlib import Path
@@ -142,6 +143,16 @@ def test_browser_audio_is_requested_and_routed_per_page(native_boundary, monkeyp
     assert nodes["input_0"]["url"] == "unix:" + sockets[1]
     assert nodes["input_0"]["format"] == "f32le"
     assert app.audio_edges == (("cam", "input_0_audio_realtime"),)
+    # The stream's timestamps count its samples, so after a hole in it the page's sound is late for
+    # good. Pacing takes a new anchor before that is later than the audio mixer plays: at its own
+    # 0.25 s a page 70 to 250 ms late was silent on program until it was loaded again.
+    period = Fraction(*reversed(config.rate_pair(cfg.fps)))
+    latency = config.default_latency_ms(1 / period) / 1000
+    late_after = nodes["realtime_audio_0"]["negative_time_tolerance"]
+    assert late_after == mixer_application._page_audio_late_after(MixerOptions(), cfg)
+    assert 0.005 <= late_after <= (latency - period) / 2 < 0.25
+    assert mixer_application._page_audio_late_after(MixerOptions(mixer_latency_ms=200), cfg) == pytest.approx((0.2 - period) / 2)
+    assert mixer_application._page_audio_late_after(MixerOptions(mixer_latency_ms=10), cfg) == 0.005
 
 
 def test_public_import_needs_neither_demo_nor_native_engine(tmp_path):
