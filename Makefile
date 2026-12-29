@@ -209,7 +209,9 @@ endif
 CUDA_FATBIN_GENCODE_FLAGS = $(foreach arch,$(CUDA_FATBIN_ARCHS),-gencode arch=compute_$(arch),code=sm_$(arch)) -gencode arch=compute_$(CUDA_FATBIN_PTX_ARCH),code=compute_$(CUDA_FATBIN_PTX_ARCH) $(foreach arch,$(CUDA_FATBIN_PTX_SASS_ARCHS),-gencode arch=compute_$(CUDA_FATBIN_PTX_ARCH),code=sm_$(arch))
 
 ifeq ($(CUDA_MODULE_IMAGE_FORMAT),fatbin)
-CUDA_MODULE_IMAGE_NVCC_FLAGS = -fatbin $(CUDA_FATBIN_GENCODE_FLAGS)
+# --threads 0: nvcc compiles a kernel's architectures at once, on as many threads as the machine
+# has CPUs, instead of one after another (cuda_rect_scale.cu: one ptxas run of minutes per arch).
+CUDA_MODULE_IMAGE_NVCC_FLAGS = -fatbin --threads 0 $(CUDA_FATBIN_GENCODE_FLAGS)
 else ifeq ($(CUDA_MODULE_IMAGE_FORMAT),ptx)
 CUDA_MODULE_IMAGE_NVCC_FLAGS = -ptx
 else
