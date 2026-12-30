@@ -109,6 +109,13 @@ and AArch64 patches, and the opt-in [libmxl demuxer and muxer](#the-series)
   counts and reconnects via the `NDIS` control message during reads, even when
   no picture arrives. The optional `video_only` mode skips audio capture so the
   first packet of a graphics input can supply its video parameters.
+- `0033` makes a VideoToolbox encoder with `flags=+low_delay` and no frame
+  reordering return a frame's packet from the call that sent the frame.
+  Upstream takes at most one finished packet per frame sent and never waits,
+  so the frames that go in while a session starts (four at 1080p30 from
+  hardware frames on Apple silicon, 133 ms) stay queued for the life of the
+  stream. The call now completes the session's pending frames first, and takes
+  as long as the encode does. Other VideoToolbox streams are unchanged.
 - Upstream rejects a frame whose size differs from its link's (since
   `f2bf7a2440`). A writable copy of a decoded hardware frame comes from the
   decoder's pool, whose surfaces have the coded size (1920x1088 for 1080p

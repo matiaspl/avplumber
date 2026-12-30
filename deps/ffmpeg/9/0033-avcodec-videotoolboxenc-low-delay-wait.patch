@@ -1,0 +1,46 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: avplumber patches <patches@local>
+Date: Wed, 30 Dec 2026 21:03:07 +0100
+Subject: [PATCH] avcodec/videotoolboxenc: a low-delay frame's packet leaves
+ with its call
+
+vtenc_frame() hands a frame to the session and takes at most one finished
+packet, without waiting. A session's first frame takes several frame times,
+so a live sender has put in several more frames by the time the first packet
+exists. From then on one frame goes in and one packet comes out, and the
+encoder stays that many frames behind for the life of the stream: four
+frames, 133 ms, for 1080p30 from hardware frames on Apple silicon.
+
+With AV_CODEC_FLAG_LOW_DELAY and no frame reordering, complete the session's
+pending frames before taking the packet. The delay is then the encode time,
+and a later stall leaves nothing behind. Other streams are unchanged.
+---
+ libavcodec/videotoolboxenc.c | 15 +++++++++++++++
+ 1 file changed, 15 insertions(+)
+
+diff --git a/libavcodec/videotoolboxenc.c b/libavcodec/videotoolboxenc.c
+index 36a08d0..7d0e27b 100644
+--- a/libavcodec/videotoolboxenc.c
++++ b/libavcodec/videotoolboxenc.c
+@@ -2638,6 +2638,21 @@ static av_cold int vtenc_frame(
+         }
+ 
+         vtctx->frame_ct_in++;
++
++        /* Low delay: the frame's packet leaves with this call. A call takes
++         * at most one packet, so the packets a session is behind by -- its
++         * first frame takes several frame times -- would otherwise stay
++         * behind for the life of the stream. A dropped frame gives no packet
++         * and an error wakes no waiter, hence not a wait on the queue. */
++        if ((avctx->flags & AV_CODEC_FLAG_LOW_DELAY) && !vtctx->has_b_frames) {
++            status = VTCompressionSessionCompleteFrames(vtctx->session,
++                                                        kCMTimeInvalid);
++            if (status) {
++                av_log(avctx, AV_LOG_ERROR, "Error completing frame: %d\n", status);
++                status = AVERROR_EXTERNAL;
++                goto end_nopkt;
++            }
++        }
+     } else if(!vtctx->flushing) {
+         vtctx->flushing = true;
+ 
