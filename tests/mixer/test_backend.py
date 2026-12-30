@@ -94,7 +94,7 @@ def test_bus_without_a_pgm_layout_skips_the_program_tap_and_labels_outputs(nativ
     # Page 1 of 2: twelve tiles, no PGM pad.
     assert pages["src"] == pages["subscriptions"] == [f"aux_mv2_source_{i}" for i in range(13)]
     assert [layer["input"] for layer in pages["layers"]] == list(range(12))
-    assert pages["latency_ms"] == 80
+    assert pages["latency_ms"] == pytest.approx(40 + 100 / 3)   # 25 fps: a frame and the margin
     assert pages["max_layers"] == 640 and graph["mixer_wipe_overlay"]["max_layers"] == 2
     # Scene slots read the take clock for a move transition, as the keyer does.
     assert graph["mixer_comp_a"]["mixer"] == graph["mixer_comp_b"]["mixer"] == "mixer"
@@ -117,7 +117,7 @@ def test_bus_without_a_pgm_layout_skips_the_program_tap_and_labels_outputs(nativ
         # hold back the program cell with it.
         assert graph["program_aux_tap"]["drop"] is True
         # Same playout latency; the PGM pad (after the 13 sources) is shown one tick later instead.
-        assert graph["aux_mv_comp"]["latency_ms"] == 80
+        assert graph["aux_mv_comp"]["latency_ms"] == pytest.approx(40 + 100 / 3)
         assert graph["aux_mv_comp"]["pgm_delay_frames"] == 1
         assert graph["aux_mv_comp"]["src"][-1] == "aux_mv_pgm"   # the delayed input is the last one
         assert "pgm_delay_frames" not in pages

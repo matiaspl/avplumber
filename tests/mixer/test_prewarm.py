@@ -517,7 +517,7 @@ def test_a_held_wipe_request_reaches_the_engine_whole_and_no_hold_sends_none(nat
                      '"wipe_file": "/media/wipe.mov", "duration_sec": 1.2}')
 
 
-@pytest.mark.parametrize("fps, delay_ms", [(25, 40), (30, 1000 / 30), (50, 40), (60, 1000 / 30)])
+@pytest.mark.parametrize("fps, delay_ms", [(24, 100 / 3), (25, 100 / 3), (30, 100 / 3), (50, 100 / 3), (60, 100 / 3)])
 def test_a_scrubbed_wipe_clip_is_pushed_one_frame_before_the_overlay_deadline(native_boundary, fps, delay_ms):
     # As late as the overlay can still draw it: a lever wipe follows the T-bar as soon as a mix does.
     nodes = application(native_boundary, fps=fps, wipe_cache_mb=256).avp.nodes

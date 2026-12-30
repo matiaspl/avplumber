@@ -35,7 +35,7 @@ HLG/PQ require 10-bit storage. Browser graphics are SDR; the compositor converts
 | `aux_input_poll_ms` | unset | the AUX buses' input polling interval, independent of `input_poll_ms`. Setup uses `16` ms for the L4 CUarray profile. Buses still wake at their output deadlines and immediately for control changes; polling less often reduces queue checks between ticks. Keep the interval below the fastest subscribed input's frame period |
 | `scene_max_depth` | 4 | how deep [scenes inside scenes](#scenes-inside-scenes) may nest, 1 to 8: a scene with no scene among its items has depth 0 |
 | `flatten_spare` | 0 | free flatten slots, 0 to 8, for scenes flattened while the show runs ([live scene edits](#live-scene-edits)). Each is a pad on every compositor with its fan-out, and one subscription (off until a scene is flattened into it) on the fan-out of every source with alpha; cameras without alpha gain nothing. Setup's shows have 2 |
-| `latency_ms` | 2 frames up to 30 fps, 3 at 50/60 | playout buffer between a source frame's arrival and its tick (80 ms at 25 fps, 50 ms at 60). A frame later than that is skipped and the previous one repeated, so set it just above the worst source jitter; must stay below six frames. `--mixer-latency-ms` on the command line overrides it |
+| `latency_ms` | one frame and 33 ms | playout buffer between a source frame's arrival and its tick (75 ms at 24 fps, 73 at 25, 67 at 30, 53 at 50, 50 at 60). A frame later than that is skipped and the previous one repeated, so set it just above the worst source jitter; must stay below six frames. `--mixer-latency-ms` on the command line overrides it |
 
 ## Live scene edits
 

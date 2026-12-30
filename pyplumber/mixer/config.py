@@ -208,11 +208,17 @@ def key_fade_seconds(value: Any, where: str) -> float:
     return float(value)
 
 
+PLAYOUT_MARGIN_MS = 100 / 3   # what a late source or pass may take of the playout buffer, at any rate
+
+
 def default_latency_ms(fps):
-    """Playout deadline: 2 output frames up to 30 fps (80 ms at 25, 67 at 29.97/30), 3 at 50/60
-    (60/50 ms). Two 60 fps frames left 17 ms of slack for a late source or pass and missed
-    deadlines under load; two frames at 25/30 fps held the measured shows cleanly."""
-    return (2 if fps < 40 else 3) * 1000 / float(fps)
+    """Playout deadline: one output frame and PLAYOUT_MARGIN_MS, the same rule at every rate
+    (75 ms at 24 fps, 73 at 25, 67 at 29.97/30, 53 at 50, 50 at 59.94/60). The frame is what the
+    mixer's parts take out of the buffer by the frame (a flattened scene's lead, a wipe's scrub
+    delay, a page's sound); the margin is for what is late by the clock: a source or a pass.
+    Half this margin (two 60 fps frames) missed deadlines under load; this one held the measured
+    shows at 25/30 and 60 fps."""
+    return 1000 / float(fps) + PLAYOUT_MARGIN_MS
 
 
 def earlier_browser_ring_size(value):

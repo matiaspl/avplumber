@@ -713,12 +713,12 @@ def test_latency_budget_counts_the_pgm_delay(cfg, spec, limit):
 
 
 def test_bus_latency_defaults_to_the_main_mixer(cfg):
-    # 60 fps program, 30 fps aux: the main mixer's buffer (three 60 fps ticks, 1.5 aux ticks), so
+    # 60 fps program, 30 fps aux: the main mixer's buffer (a 60 fps tick and 33 ms, 1.5 aux ticks), so
     # the pvw cell can leave with the program; the sources reach both at the same time.
     assert make_bus(cfg, bus_json()).latency_ms() == default_latency_ms(60) == 50
     cfg25 = replace(cfg, fps=25)
-    for latency, expected in ((default_latency_ms(25), 80), (120, 120), (20, 20)):
-        assert make_bus(cfg25, pages_json(), latency_ms=latency).latency_ms() == expected
+    for latency, expected in ((default_latency_ms(25), 40 + 100 / 3), (120, 120), (20, 20)):
+        assert make_bus(cfg25, pages_json(), latency_ms=latency).latency_ms() == pytest.approx(expected)
     assert make_bus(cfg, bus_json(latency_ms=70)).latency_ms() == 70   # the bus's own wins
 
 
