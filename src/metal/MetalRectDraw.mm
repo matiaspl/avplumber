@@ -6,6 +6,7 @@
 #include "../instance_shared.hpp"
 
 #import <CoreVideo/CoreVideo.h>
+#import <IOSurface/IOSurface.h>
 #import <Metal/Metal.h>
 
 extern "C" {
@@ -15,6 +16,7 @@ extern "C" {
 #include <algorithm>
 #include <cmath>
 #include <stdexcept>
+#include <unordered_map>
 
 namespace avp::metal {
 namespace {
@@ -254,9 +256,72 @@ struct MetalRectDraw::Impl {
     id<MTLRenderPipelineState> yuv_blend = nil;
     id<MTLRenderPipelineState> mix = nil;
 
+    // Its own cache, not the context's: a cache has one lock, and every compositor wraps each
+    // layer's frame in a texture on every tick. Sharing one made them wait for each other.
+    CVMetalTextureCacheRef cache = nullptr;
+
     explicit Impl(InstanceData &instance) {
         context = InstanceSharedObjects<MetalContext>::get(instance, "metal").get();
         if (context == nullptr) throw std::runtime_error("MetalRectDraw: no Metal context");
+        if (CVMetalTextureCacheCreate(kCFAllocatorDefault, nullptr, context->device(), nullptr, &cache) !=
+            kCVReturnSuccess) {
+            cache = nullptr;
+            throw std::runtime_error("MetalRectDraw: cannot create the texture cache");
+        }
+    }
+    // A layer's frame is an IOSurface out of its source's pool, which hands the same few surfaces
+    // round and round. A texture is made of a surface once and kept, not made anew on every tick:
+    // CVMetalTextureCacheCreateTextureFromImage costs a compositor of many layers most of its tick.
+    struct Wrapped {
+        id<MTLTexture> texture;
+        uint64_t used;
+    };
+    std::unordered_map<uint64_t, Wrapped> wrapped;
+    uint64_t draws = 0;
+
+    /// The texture of a plane of `buffer`, or nil where it must be made the other way: the buffer
+    /// has no surface, or the plane is not `width` by `height`.
+    id<MTLTexture> wrap(CVPixelBufferRef buffer, MTLPixelFormat format, size_t plane, int width, int height) {
+        IOSurfaceRef surface = CVPixelBufferGetIOSurface(buffer);
+        if (surface == nullptr) return nil;
+        const uint64_t key = (uint64_t(IOSurfaceGetID(surface)) << 32) | (uint64_t(plane) << 16) |
+                             (uint64_t(format) & 0xffff);
+        auto found = wrapped.find(key);
+        if (found != wrapped.end()) {
+            found->second.used = draws;
+            return found->second.texture;
+        }
+        const bool planar = IOSurfaceGetPlaneCount(surface) > 0;
+        const size_t w = planar ? IOSurfaceGetWidthOfPlane(surface, plane) : IOSurfaceGetWidth(surface);
+        const size_t h = planar ? IOSurfaceGetHeightOfPlane(surface, plane) : IOSurfaceGetHeight(surface);
+        if ((!planar && plane != 0) || w != size_t(width) || h != size_t(height)) return nil;
+        MTLTextureDescriptor *descriptor =
+            [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format width:w height:h mipmapped:NO];
+        descriptor.usage = MTLTextureUsageShaderRead;
+        id<MTLTexture> texture = [context->device() newTextureWithDescriptor:descriptor iosurface:surface plane:plane];
+        if (texture == nil) return nil;
+        wrapped.emplace(key, Wrapped{texture, draws});
+        return texture;
+    }
+    /// After a draw: lets go of the surfaces no layer has shown for some seconds, so that a source
+    /// that left does not keep its pool.
+    void forgetUnused() {
+        if (++draws % 64) return;
+        for (auto it = wrapped.begin(); it != wrapped.end();) {
+            if (draws - it->second.used > 256) {
+                [it->second.texture release];
+                it = wrapped.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+    ~Impl() {
+        for (auto &entry : wrapped) [entry.second.texture release];
+        if (cache != nullptr) {
+            CVMetalTextureCacheFlush(cache, 0);
+            CFRelease(cache);
+        }
     }
 
     id<MTLRenderPipelineState> makePipeline(id<MTLLibrary> library, NSString *fragment, bool blending) {
@@ -317,7 +382,7 @@ void MetalRectDraw::draw(const std::vector<avp::mixer::DrawOp> &ops, const av::V
     (void)color_src;
     CVPixelBufferRef destination = pixelBufferFromFrame(output);
     if (destination == nullptr) return;
-    CVMetalTextureCacheRef cache = impl_->context->textureCache();
+    CVMetalTextureCacheRef cache = impl_->cache;
     CVMetalTextureRef canvas_texture = nullptr;
     if (CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault, cache, destination, nil,
                                                   MTLPixelFormatBGRA8Unorm, canvas_.width,
@@ -379,40 +444,51 @@ void MetalRectDraw::draw(const std::vector<avp::mixer::DrawOp> &ops, const av::V
             const bool tenbit = sw == AV_PIX_FMT_P010LE;
             const MTLPixelFormat luma_format = tenbit ? MTLPixelFormatR16Unorm : MTLPixelFormatR8Unorm;
             const MTLPixelFormat chroma_format = tenbit ? MTLPixelFormatRG16Unorm : MTLPixelFormatRG8Unorm;
-            CVMetalTextureRef luma = nullptr, chroma = nullptr;
-            if (CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault, cache, source, nil,
-                                                          luma_format, op.src_w, op.src_h, 0,
-                                                          &luma) != kCVReturnSuccess)
-                continue;
-            if (CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault, cache, source, nil,
-                                                          chroma_format, op.src_w / 2, op.src_h / 2,
-                                                          1, &chroma) != kCVReturnSuccess) {
-                CFRelease(luma);
-                continue;
+            id<MTLTexture> luma_texture = impl_->wrap(source, luma_format, 0, op.src_w, op.src_h);
+            id<MTLTexture> chroma_texture =
+                luma_texture == nil ? nil : impl_->wrap(source, chroma_format, 1, op.src_w / 2, op.src_h / 2);
+            if (chroma_texture == nil) {
+                CVMetalTextureRef luma = nullptr, chroma = nullptr;
+                if (CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault, cache, source, nil,
+                                                              luma_format, op.src_w, op.src_h, 0,
+                                                              &luma) != kCVReturnSuccess)
+                    continue;
+                if (CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault, cache, source, nil,
+                                                              chroma_format, op.src_w / 2, op.src_h / 2,
+                                                              1, &chroma) != kCVReturnSuccess) {
+                    CFRelease(luma);
+                    continue;
+                }
+                held.push_back(luma);
+                held.push_back(chroma);
+                luma_texture = CVMetalTextureGetTexture(luma);
+                chroma_texture = CVMetalTextureGetTexture(chroma);
             }
-            held.push_back(luma);
-            held.push_back(chroma);
             YuvParams params;
             yuvParams(*op.src, sw, params);
             params.opacity = opacity;
             const bool blended = op.layer.blend || op.layer.opacity < 1.f;
             [encoder setRenderPipelineState:blended ? impl_->yuv_blend : impl_->yuv_blit];
-            [encoder setFragmentTexture:CVMetalTextureGetTexture(luma) atIndex:0];
-            [encoder setFragmentTexture:CVMetalTextureGetTexture(chroma) atIndex:1];
+            [encoder setFragmentTexture:luma_texture atIndex:0];
+            [encoder setFragmentTexture:chroma_texture atIndex:1];
             [encoder setFragmentBytes:&params length:sizeof(params) atIndex:1];
         } else {
-            CVMetalTextureRef source_texture = nullptr;
-            if (CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault, cache, source, nil,
-                                                          MTLPixelFormatBGRA8Unorm, op.src_w,
-                                                          op.src_h, 0, &source_texture) !=
-                kCVReturnSuccess)
-                continue;
-            held.push_back(source_texture);
+            id<MTLTexture> texture = impl_->wrap(source, MTLPixelFormatBGRA8Unorm, 0, op.src_w, op.src_h);
+            if (texture == nil) {
+                CVMetalTextureRef source_texture = nullptr;
+                if (CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault, cache, source, nil,
+                                                              MTLPixelFormatBGRA8Unorm, op.src_w,
+                                                              op.src_h, 0, &source_texture) !=
+                    kCVReturnSuccess)
+                    continue;
+                held.push_back(source_texture);
+                texture = CVMetalTextureGetTexture(source_texture);
+            }
             const bool keyed = op.layer.key.mode != avp::mixer::KeySpec::Mode::None;
             const bool blended = op.layer.blend || op.layer.opacity < 1.f;
             [encoder setRenderPipelineState:keyed ? impl_->key_blend
                                                   : (blended ? impl_->blend : impl_->blit)];
-            [encoder setFragmentTexture:CVMetalTextureGetTexture(source_texture) atIndex:0];
+            [encoder setFragmentTexture:texture atIndex:0];
             // Drawn without blending, a premultiplied picture is already the picture over black.
             const float premultiplied = (keyed || blended) && isPremultiplied(*op.src) ? 1.f : 0.f;
             [encoder setFragmentBytes:&premultiplied length:sizeof(premultiplied) atIndex:2];
@@ -437,6 +513,7 @@ void MetalRectDraw::draw(const std::vector<avp::mixer::DrawOp> &ops, const av::V
     [commands waitUntilCompleted];
     for (CVMetalTextureRef texture : held) CFRelease(texture);
     CFRelease(canvas_texture);
+    impl_->forgetUnused();
 }
 
 void MetalRectDraw::mix(const av::VideoFrame &a, const av::VideoFrame &b,
@@ -446,7 +523,7 @@ void MetalRectDraw::mix(const av::VideoFrame &a, const av::VideoFrame &b,
     CVPixelBufferRef pa = pixelBufferFromFrame(a);
     CVPixelBufferRef pb = pixelBufferFromFrame(b);
     if (destination == nullptr || pa == nullptr || pb == nullptr) return;
-    CVMetalTextureCacheRef cache = impl_->context->textureCache();
+    CVMetalTextureCacheRef cache = impl_->cache;
     CVMetalTextureRef canvas_texture = nullptr, a_texture = nullptr, b_texture = nullptr;
     if (CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault, cache, destination, nil,
                                                   MTLPixelFormatBGRA8Unorm, canvas_.width,
