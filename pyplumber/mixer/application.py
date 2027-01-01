@@ -1533,6 +1533,9 @@ def _build_from_config(options: MixerOptions, cfg: "mixer_config.MixerConfig", a
                                                  group=group, event_loop=_pacing_loop(index),
                                                  late_after=_page_audio_late_after(options, cfg))
                 audio_edges.append((source.id, audio_edge))
+                # A page that plays no sound sends none, so its input times out and starts again
+                # every 20 s by design: that is no reason to fail a start still waiting to go on air.
+                restarting_inputs.append(f"input_{index}")
         else:
             fps_num, fps_den = mixer_config.rate_pair(cfg.fps)
             file_params: dict[str, Any] = dict(group=group, fps=fps_num, fps_den=fps_den, hwaccel=HWACCEL, loop=source.loop,
