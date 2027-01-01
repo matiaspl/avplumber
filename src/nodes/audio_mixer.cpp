@@ -583,7 +583,11 @@ public:
         {
             std::lock_guard<std::mutex> lock(mutex_);
             drainControls();
-            mixDue(avp::mixer::monotonicNs());
+            // The first call only sets the first block and makes the queues that ingest() writes to.
+            if (next_block_ < 0) mixDue(avp::mixer::monotonicNs());
+            // Read what the sources delivered before mixing what is due. This thread can wake
+            // after a deadline; a block mixed first would then be silence for sound that had
+            // been waiting on its edge in time.
             for (size_t i = 0; i < source_edges_.size(); ++i) {
                 while (av::AudioSamples* p = source_edges_[i]->peek()) {
                     if (!isEofMarker(*p)) ingest(sources_[i], *p);
