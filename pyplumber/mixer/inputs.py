@@ -22,6 +22,7 @@ import os
 from typing import Optional, Sequence
 
 from ..live_inputs import is_live_input
+from .audio_mixer import REALTIME_THREAD
 from .color import Color
 
 
@@ -200,7 +201,7 @@ def _decode_audio(avp, api, tag, packets, *, group, restart, audio_sample_rate, 
     decoded, resampled = f"input_{tag}_audio_decoded", f"input_{tag}_audio_resampled"
     avp.addNode(api.DecAudio({
         "name": f"decode_audio_{tag}", "src": packets, "dst": decoded,
-        "group": group, **restart, **({"optional": True} if optional else {}),
+        "group": group, **restart, **({"optional": True} if optional else {}), **REALTIME_THREAD,
     }))
     # audio_mixer's ingest() would convert rate, format and layout itself, so this node is
     # not needed for correctness. It is here for where the work runs: the mixer ingests
@@ -213,7 +214,7 @@ def _decode_audio(avp, api, tag, packets, *, group, restart, audio_sample_rate, 
     avp.addNode(api.ResampleAudioForwardChannels({
         "name": f"resample_audio_{tag}", "src": decoded, "dst": resampled,
         "dst_sample_rate": audio_sample_rate,
-        "dst_sample_format": "fltp", "compensation": 0, "group": group, **restart,
+        "dst_sample_format": "fltp", "compensation": 0, "group": group, **restart, **REALTIME_THREAD,
     }))
     return _pace_audio(
         avp, api, tag, resampled, group=group, sync_team=sync_team,
@@ -240,7 +241,7 @@ def _pace_audio(avp, api, tag: str, src: str, *, group: str,
     loop = {} if event_loop is None else {"event_loop": event_loop}
     avp.addNode(api.Realtime({
         "name": f"realtime_audio_{tag}", "src": src, "dst": f"input_{tag}_audio_realtime",
-        "set_pts": True, "master": False, "group": group, **loop,
+        "set_pts": True, "master": False, "group": group, **loop, **REALTIME_THREAD,
         # One source with the video node: a timestamp jump under host sync moves both together.
         "sync_source": f"input_{tag}",
         **({} if sync_team is None else {"team": sync_team}),

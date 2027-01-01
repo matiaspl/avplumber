@@ -7,6 +7,9 @@
 #include <thread>
 #ifdef __APPLE__
 #include <pthread.h>
+#include <mach/mach.h>
+#include <mach/mach_time.h>
+#include <mach/thread_policy.h>
 #else
 #include <sys/prctl.h>
 #endif
@@ -98,6 +101,28 @@ void set_thread_name_internal(const char* name) {
 void set_thread_name(const std::string &name) {
     current_thread.name = name;
     set_thread_name_internal(name.c_str());
+}
+
+void set_thread_realtime() {
+#ifdef __APPLE__
+    static thread_local bool done = false;
+    if (done) return;
+    done = true;
+    mach_timebase_info_data_t timebase;
+    mach_timebase_info(&timebase);
+    auto ticks = [&timebase](uint64_t ns) { return static_cast<uint32_t>(ns * timebase.denom / timebase.numer); };
+    // The thread asks for up to 1 ms of work within 4 ms of waking. A thread that works for longer
+    // than it asked is put back with the others by the kernel, so it cannot hold a core.
+    thread_time_constraint_policy_data_t policy;
+    policy.period = 0;
+    policy.computation = ticks(1000000);
+    policy.constraint = ticks(4000000);
+    policy.preemptible = TRUE;
+    const mach_port_t self = pthread_mach_thread_np(pthread_self());
+    const kern_return_t error = thread_policy_set(self, THREAD_TIME_CONSTRAINT_POLICY,
+        reinterpret_cast<thread_policy_t>(&policy), THREAD_TIME_CONSTRAINT_POLICY_COUNT);
+    if (error != KERN_SUCCESS) logstream << "thread not made real-time: error " << error;
+#endif
 }
 
 void print_stack_trace() {

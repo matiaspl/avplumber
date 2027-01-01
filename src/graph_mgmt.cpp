@@ -61,6 +61,7 @@ bool NodeWrapper::start() {
         } catch (std::system_error&) {
         }
 
+        const bool realtime_thread = params_.value("realtime_thread", false);
         std::shared_ptr<NonBlockingNodeBase> nbnode = std::dynamic_pointer_cast<NonBlockingNodeBase>(node_);
         if (nbnode) {
             if (tick_source_!=nullptr) {
@@ -72,6 +73,10 @@ bool NodeWrapper::start() {
                     event_loop_ = InstanceSharedObjects<EventLoop>::get(manager_->instanceData(), "default");
                 }
                 nbnode->setEventLoop(event_loop_, false);
+                if (realtime_thread) {
+                    // The loop's thread is shared: it stays real-time for every node on it.
+                    event_loop_->execute([](EventLoop&) { set_thread_realtime(); });
+                }
                 nbnode->start();
                 event_loop_->execute([nbnode](EventLoop &evl) {
                     nbnode->wrappedProcessNonBlocking(evl, false);
@@ -82,7 +87,8 @@ bool NodeWrapper::start() {
                 throw Error("tick_source or event_loop can't be specified for blocking (threaded) node");
             }
             // this is blocking Node so it requires separate thread
-            thread_ = make_unique<std::thread>(start_thread(name_, [this]() {
+            thread_ = make_unique<std::thread>(start_thread(name_, [this, realtime_thread]() {
+                if (realtime_thread) set_thread_realtime();
                 this->threadFunction();
             }));
         }

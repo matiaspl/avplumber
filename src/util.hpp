@@ -60,6 +60,9 @@ namespace {
 }
 
 void set_thread_name(const std::string &name);
+// Puts the calling thread under the host's real-time scheduling, so that it runs when it is due
+// even while every core is busy. macOS only; elsewhere it does nothing. Safe to call again.
+void set_thread_realtime();
 std::string now_str();
 
 /// RFC 3339 UTC with milliseconds (``2026-11-09T10:00:00.123Z``), never local time:

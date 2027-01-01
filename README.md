@@ -235,6 +235,7 @@ Each node is described by a JSON object consisting of the following fields:
 * `optional` (bool) - optional: when creating the node fails:
   * `true` - ignore exceptions (return 20x) and pretend nothing bad happened
   * `false` (default) - fail the whole operation (e.g. starting a group)
+* `realtime_thread` (bool) - optional, default `false`, macOS only (ignored elsewhere): run the node's thread under the real-time scheduling policy, so that it runs when it is due even while every core is busy. Meant for the nodes that carry sound to a deadline, where late work is heard as a gap. A [non-blocking node](#non-blocking-nodes) makes the thread of its event loop real-time, for every node on that loop; with `tick_source` the field does nothing.
 
 Most nodes have also their specific parameters which are specified on the same level as the fields above.
 

@@ -19,7 +19,13 @@ protocol ``audio_gain.py``'s gain controller drives.
 """
 from __future__ import annotations
 
+import sys
 from typing import Mapping, Optional, Sequence, Tuple
+
+# Node fields for a node that carries sound to the mixer's deadline. Sound that reaches a block
+# late is replaced with silence, and on a loaded Mac a thread at the default priority can wait
+# tens of milliseconds for a core. avplumber implements `realtime_thread` on macOS only.
+REALTIME_THREAD = {"realtime_thread": True} if sys.platform == "darwin" else {}
 
 AUDIO_MIXER = "audio_mixer"   # the node a show whose sources have audio mixes it in
 
@@ -57,7 +63,7 @@ def wire_audio_mixer(
     if outputs is None:
         outputs = {"program": f"{name}_program"}
     avp.addNode(api.AudioMixer({
-        "name": name,
+        "name": name, **REALTIME_THREAD,
         "src": src,
         "source_ids": source_ids,
         "outputs": dict(outputs),
